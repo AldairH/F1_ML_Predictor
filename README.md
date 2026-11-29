@@ -28,7 +28,8 @@ f1_ml_predictor/
 │   ├── modelos_entrenados.pkl               # Modelos LightGBM (LambdaRank y Clasificador) por ventana anual
 │   ├── fase3_metricas_ranking.csv           # Métricas por carrera: NDCG@10, NDCG@20, Spearman y Top-1 Acc
 │   ├── fase5_evolucion_campeonato.csv       # Probabilidades de título ronda por ronda (2021-2025)
-│   ├── fase5_metricas_campeonato.csv        # Evaluación Brier Score y Log-Loss contra Baselines
+│   ├── fase5_metricas_campeonato.csv        # Evaluación Brier multiclase y -log P(campeón) contra Baselines
+│   ├── fase5_validacion_tau.csv             # Selección de tau en 2016-2020 (grid de 7 valores)
 │   ├── fig1_evolucion_probabilidades_2021_2025.png
 │   └── fig2_comparacion_modelos_brier_logloss.png
 ├── src/
@@ -93,7 +94,7 @@ python src/simulador.py
 ```
 
 ### Fase 5: Backtesting Histórico de Campeonatos Ronda por Ronda
-Simula el resto de la temporada después de cada una de las 114 rondas entre 2021 y 2025 ($342,000$ temporadas simuladas en total) y calcula el **Brier Score** y **Log-Loss** frente a los dos *baselines* y al clasificador base:
+Simula el resto de la temporada después de cada una de las 114 rondas entre 2021 y 2025 ($342,000$ temporadas simuladas en total) y calcula el **Brier multiclase** y el **-log P(campeón)** frente a los dos *baselines* y al clasificador base. Antes, elige la temperatura $\tau$ de Plackett-Luce con las temporadas de validación 2016–2020 (`ANIOS_VALIDACION` en `config.py`), nunca con 2021–2025:
 ```bash
 python src/backtest.py
 ```
@@ -121,9 +122,13 @@ python src/demo_what_if.py
 
 ### B. Calibración de Probabilidad de Campeonato (Backtesting Global 2021–2025, 114 Rondas)
 
-| Enfoque de Predicción de Campeonato | Brier Score ($\downarrow$) | Log-Loss ($\downarrow$) | Reducción de Error (Brier vs Determinista) |
+| Enfoque de Predicción de Campeonato | Brier multiclase ($\downarrow$) | -log P(campeón) ($\downarrow$) | Reducción de Error (Brier vs Determinista) |
 | :--- | :---: | :---: | :---: |
-| 1. Baseline: Motor Determinista Actual | 0.0295 | 0.1138 | Referencia (0.0%) |
-| 2. Baseline: "Gana el Líder en Puntos" | 0.0217 | 0.1988 | -26.4% |
-| 3. Clasificador Base + Monte Carlo | 0.0200 | 0.0684 | -32.2% |
-| **4. LightGBM `lambdarank` + Plackett-Luce MC** | **0.0186** | **0.0635** | **-36.9% (Mejor Modelo)** |
+| 1. Baseline: Motor Determinista Actual | 0.6498 | 1.7793 | Referencia (0.0%) |
+| 2. Baseline: "Gana el Líder en Puntos" | 0.4781 | 2.1875 | -26.4% |
+| 3. Clasificador Base + Monte Carlo | 0.3804 | 0.6753 | -41.5% |
+| **4. LightGBM `lambdarank` + Plackett-Luce MC** | **0.3620** | **0.6134** | **-44.3% (Mejor Modelo)** |
+
+**Definiciones.** *Brier multiclase*: en cada ronda, $\sum_i (p_i - y_i)^2$ sobre todos los pilotos ($y_i = 1$ solo para el campeón real); se promedia sobre las 114 rondas. *-log P(campeón)*: logaritmo negativo de la probabilidad asignada al campeón real (recortada a $[10^{-4}, 1]$), promediado sobre las rondas. Las versiones binarias por fila piloto-ronda usadas antes (0.0295 y 0.1138 para el determinista) se conservan en el CSV como `Brier_Binario` y `LogLoss_Binario`.
+
+**Nota de rigor.** Solo hay 5 campeonatos evaluados. Por temporada, el modelo 4 tiene menor -log P(campeón) que el clasificador base en 4 de 5 y que el baseline del líder en 3 de 5 (lo imprime `backtest.py`). La temperatura $\tau$ se elige en 2016–2020 sobre un grid de 7 valores; en esta corrida resultó 3.0, el valor máximo del grid, por lo que el óptimo podría estar fuera de él (ver `resultados/fase5_validacion_tau.csv`).

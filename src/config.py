@@ -14,6 +14,8 @@ for directorio in [DIR_DATA_RAW, DIR_DATA_PROCESSED, DIR_RESULTADOS]:
 # Rango de la Era Híbrida
 ANIO_INICIO = 2014
 ANIO_FIN = 2025
+# Temporadas de validación para elegir hiperparámetros (p. ej. tau) sin tocar 2021-2025
+ANIOS_VALIDACION = [2016, 2017, 2018, 2019, 2020]
 
 # Sistema de puntos F1 (P1 a P10) y Sprint (P1 a P8)
 PUNTOS_CARRERA = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1] + [0] * 15

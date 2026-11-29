@@ -242,8 +242,8 @@ def generar_graficas_informe():
     x = np.arange(len(df_glob))
     width = 0.36
 
-    b1 = ax.bar(x - width / 2, df_glob["Brier_Score"], width, label="Brier Score (Menor es mejor)", color="#2B5B84")
-    b2 = ax.bar(x + width / 2, df_glob["Log_Loss"], width, label="Log-Loss (Menor es mejor)", color="#E06D53")
+    b1 = ax.bar(x - width / 2, df_glob["Brier_Score"], width, label="Brier multiclase (Menor es mejor)", color="#2B5B84")
+    b2 = ax.bar(x + width / 2, df_glob["Log_Loss"], width, label="-log P(campeón) (Menor es mejor)", color="#E06D53")
 
     ax.set_title("Evaluación Global de Probabilidad de Campeonato (2021-2025, 114 Rondas)", fontsize=11, fontweight="bold")
     ax.set_xticks(x)

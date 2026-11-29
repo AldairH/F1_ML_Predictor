@@ -5,14 +5,17 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import brier_score_loss, log_loss
 
-from config import DIR_DATA_PROCESSED, DIR_RESULTADOS
+from config import ANIOS_VALIDACION, DIR_DATA_PROCESSED, DIR_RESULTADOS
+from entrenar_modelo import FEATURES_FUTURO, entrenar_clasificador_base, entrenar_ranker
 from simulador import SimuladorPlackettLuceMC
 
 warnings.filterwarnings("ignore")
 
 ANIOS_BACKTEST = [2021, 2022, 2023, 2024, 2025]
 EPS = 1e-4  # Suavizado de Laplace para evitar log(0) en Log-Loss
-
+# Grid de temperaturas tau (Plackett-Luce) evaluado en ANIOS_VALIDACION (2016-2020)
+GRID_COMPLETO = {"tau": (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)}
+N_SIMS_VALIDACION = 1000  # simulaciones por ronda al elegir tau (el backtest final usa 3,000)
 
 class WrapperClasificadorRanker:
     """
@@ -47,6 +50,77 @@ def calcular_baseline_lider_puntos(
     es_lider = (pts_actuales == max_pts).astype(float)
     return es_lider / np.sum(es_lider)
 
+def metricas_por_ronda(df_rondas: pd.DataFrame, col_p: str):
+    """
+    Métricas de calibración del campeonato, una por ronda (temporada, ronda):
+      - Brier multiclase: suma de (p_i - y_i)^2 sobre TODOS los pilotos de la ronda,
+        con y_i = 1 solo para el campeón real.
+      - -log P(campeón): sorpresa logarítmica de la probabilidad que el modelo
+        asignó al campeón real (recortada a [EPS, 1] para evitar log(0)).
+    """
+    d = df_rondas.assign(_sq=(df_rondas[col_p] - df_rondas["es_campeon_real"]) ** 2)
+    brier = d.groupby(["temporada", "ronda"])["_sq"].sum()
+    p_campeon = d[d["es_campeon_real"] == 1].set_index(["temporada", "ronda"])[col_p]
+    nll = -np.log(np.clip(p_campeon, EPS, 1.0))
+    return brier, nll
+
+
+def seleccionar_tau(df: pd.DataFrame) -> dict:
+    """
+    Elige la temperatura tau de cada modelo usando solo ANIOS_VALIDACION (2016-2020),
+    nunca las temporadas de prueba 2021-2025. Para cada año de validación T se entrena
+    con [2014 .. T-1], se simula el resto de la temporada tras cada ronda con cada tau
+    del grid y se elige el tau con menor -log P(campeón) promedio.
+    """
+    print("-> Validación de tau en", ANIOS_VALIDACION, "con grid", GRID_COMPLETO["tau"], flush=True)
+    filas = []
+    for anio in ANIOS_VALIDACION:
+        df_train = df[df["temporada"] < anio]
+        df_temp = df[df["temporada"] == anio]
+        modelos_val = {
+            "LambdaRank": entrenar_ranker(df_train, FEATURES_FUTURO),
+            "Clasificador": WrapperClasificadorRanker(
+                entrenar_clasificador_base(df_train, FEATURES_FUTURO)
+            ),
+        }
+        pts_finales = df_temp.groupby("piloto_id")["puntos_totales_finde"].sum()
+        campeon_id = pts_finales.idxmax()
+        rondas = sorted(df_temp["ronda"].unique())
+
+        for tau in GRID_COMPLETO["tau"]:
+            sim = SimuladorPlackettLuceMC(temperatura=tau, n_simulaciones=N_SIMS_VALIDACION)
+            for nombre, modelo in modelos_val.items():
+                for r in rondas:
+                    res = sim.simular_resto_temporada(df_temp, r, modelo, FEATURES_FUTURO)
+                    p = res["prob_campeon_mc"].to_numpy()
+                    y = (res["piloto_id"] == campeon_id).to_numpy().astype(float)
+                    filas.append({
+                        "Modelo": nombre,
+                        "tau": tau,
+                        "temporada": anio,
+                        "ronda": r,
+                        "brier_multiclase": float(np.sum((p - y) ** 2)),
+                        "nll_campeon": float(-np.log(np.clip(p[y == 1][0], EPS, 1.0))),
+                    })
+
+    df_val = pd.DataFrame(filas)
+    por_temp = df_val.groupby(["Modelo", "tau", "temporada"], as_index=False)[
+        ["brier_multiclase", "nll_campeon"]
+    ].mean()
+    tabla = por_temp.groupby(["Modelo", "tau"], as_index=False)[
+        ["brier_multiclase", "nll_campeon"]
+    ].mean()
+    tabla.to_csv(DIR_RESULTADOS / "fase5_validacion_tau.csv", index=False)
+
+    mejores = {}
+    print("\n--- Validación de tau (promedio de temporadas 2016-2020; menor es mejor) ---")
+    for nombre, sub in tabla.groupby("Modelo"):
+        mejor = sub.loc[sub["nll_campeon"].idxmin()]
+        mejores[nombre] = float(mejor["tau"])
+        print(f"[{nombre}]")
+        print(sub.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+        print(f"  => tau elegido: {mejores[nombre]}")
+    return mejores
 
 def ejecutar_backtest_completo():
     print("=" * 78)
@@ -57,9 +131,12 @@ def ejecutar_backtest_completo():
     with open(DIR_RESULTADOS / "modelos_entrenados.pkl", "rb") as f:
         modelos = pickle.load(f)
 
-    # Usamos 3,000 simulaciones por cada una de las 114 rondas (= 342,000 temporadas simuladas)
-    sim_lambdarank = SimuladorPlackettLuceMC(temperatura=1.15, n_simulaciones=3000)
-    sim_clasificador = SimuladorPlackettLuceMC(temperatura=1.10, n_simulaciones=3000)
+    # tau elegido SOLO con las temporadas de validación (2016-2020)
+    taus = seleccionar_tau(df)
+    print(f"[OK] tau LambdaRank = {taus['LambdaRank']} | tau Clasificador = {taus['Clasificador']}")
+
+    sim_lambdarank = SimuladorPlackettLuceMC(temperatura=taus["LambdaRank"], n_simulaciones=3000)
+    sim_clasificador = SimuladorPlackettLuceMC(temperatura=taus["Clasificador"], n_simulaciones=3000)
 
     historial_rondas = []
 
@@ -152,10 +229,15 @@ def ejecutar_backtest_completo():
             probs_raw = sub[col_p].to_numpy()
             probs_clip = np.clip(probs_raw, EPS, 1.0 - EPS)
 
-            # Brier Score sobre todos los pilotos-ronda
-            brier_global = np.mean((probs_raw - y_true) ** 2)
-            # Log-Loss binario por piloto-ronda
-            ll_global = log_loss(y_true, probs_clip, labels=[0, 1])
+            # Brier multiclase: por ronda, suma de (p_i - y_i)^2 entre todos los pilotos; luego promedio de rondas
+            brier_r, nll_r = metricas_por_ronda(sub, col_p)
+            brier_global = brier_r.mean()
+            # -log P(campeón): sorpresa logarítmica sobre el campeón real, promedio de rondas
+            ll_global = nll_r.mean()
+
+            # Versiones binarias por fila piloto-ronda (métricas anteriores, solo referencia)
+            brier_binario = np.mean((probs_raw - y_true) ** 2)
+            ll_binario = log_loss(y_true, probs_clip, labels=[0, 1])
 
             # Probabilidad media asignada al verdadero campeón a lo largo del año
             prob_media_campeon = sub[sub["es_campeon_real"] == 1][col_p].mean() * 100.0
@@ -176,6 +258,8 @@ def ejecutar_backtest_completo():
                 "Modelo": nombre_m,
                 "Brier_Score": brier_global,
                 "Log_Loss": ll_global,
+                "Brier_Binario": brier_binario,
+                "LogLoss_Binario": ll_binario,
                 "Prob_Media_Campeon": prob_media_campeon,
                 "Acc_Primera_Mitad": acc_mitad1,
             })
@@ -191,24 +275,45 @@ def ejecutar_backtest_completo():
 
     df_glob = df_met[df_met["Periodo"] == "GLOBAL (2021-2025)"]
     print("\n--- RESULTADO GLOBAL (114 Rondas evaluadas entre 2021 y 2025) ---")
-    print("Nota: Menor Brier Score y menor Log-Loss indican mejor calibración probabilística.")
+    print("Nota: menor Brier multiclase y menor -log P(campeón) indican mejor calibración probabilística.")
     print("-" * 78)
     print(
-        f"{'Modelo':<43} | {'Brier':>7} | {'LogLoss':>7} | {'Prob Campeón':>12} | {'Acc 1ª Mitad':>12}"
+        f"{'Modelo':<43} | {'Brier MC':>8} | {'-logP(c)':>8} | {'Prob Campeón':>12} | {'Acc 1ª Mitad':>12}"
     )
     print("-" * 78)
     for _, r in df_glob.iterrows():
         print(
-            f"{r['Modelo']:<43} | {r['Brier_Score']:>7.4f} | {r['Log_Loss']:>7.4f} | "
+            f"{r['Modelo']:<43} | {r['Brier_Score']:>8.4f} | {r['Log_Loss']:>8.4f} | "
             f"{r['Prob_Media_Campeon']:>11.2f}% | {r['Acc_Primera_Mitad']:>11.2f}%"
         )
 
-    print("\n--- Brier Score Desglosado por Temporada (Menor es mejor) ---")
+    print("\n--- Brier multiclase desglosado por temporada (Menor es mejor) ---")
     piv_brier = df_met[df_met["Periodo"] != "GLOBAL (2021-2025)"].pivot(
         index="Modelo", columns="Periodo", values="Brier_Score"
     )
     print(piv_brier.to_string(float_format=lambda x: f"{x:.4f}"))
 
+
+    print("\n--- -log P(campeón) (NLL) desglosado por temporada (Menor es mejor) ---")
+    piv_nll = df_met[df_met["Periodo"] != "GLOBAL (2021-2025)"].pivot(
+        index="Modelo", columns="Periodo", values="Log_Loss"
+    )
+    print(piv_nll.to_string(float_format=lambda x: f"{x:.4f}"))
+
+    print("\n--- Temporadas donde el modelo 4 tiene MENOR NLL ---")
+    nombre_m4 = "4. LightGBM LambdaRank + Plackett-Luce MC"
+    nll_m4 = piv_nll.loc[nombre_m4].to_numpy()
+    for nombre_alt in piv_nll.index:
+        if nombre_alt == nombre_m4:
+            continue
+        nll_alt = piv_nll.loc[nombre_alt].to_numpy()
+        # Se omiten alternativas cuya NLL es idéntica a la del modelo 4 (se compararía contra sí mismo)
+        if np.allclose(nll_alt, nll_m4):
+            continue
+        gana = piv_nll.columns[nll_m4 < nll_alt].tolist()
+        print(f"  vs {nombre_alt:<43}: {len(gana)}/{len(nll_m4)} temporadas {gana}")
+    
+    
     print("\n--- Evolución Muestra: Temporada 2021 (Verstappen vs Hamilton) ---")
     sub_2021 = df_bt[
         (df_bt["temporada"] == 2021)
