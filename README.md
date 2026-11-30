@@ -1,129 +1,133 @@
-# Motor de Predicción de Campeonatos F1: Antes y Después de Machine Learning
+# Predictor de campeonatos de Fórmula 1 (F1_WDC_PREDICTOR)
 
-**Materia:** Aprendizaje Automático (Machine Learning)  
-**Autor:** Aldair  
-**Enfoque Técnico:** *Learning to Rank* (`LightGBM LambdaRank`) + Modelo Probabilístico de Permutaciones (`Plackett-Luce`) + Simulación Estocástica de `Monte Carlo` (vía *Gumbel-Max Trick*).
+Proyecto de Machine Learning. Estima, ronda por ronda, la **probabilidad de que cada piloto sea campeón** combinando:
 
----
+1. **LightGBM LambdaRank** (learning to rank): puntaje de cada piloto en cada GP.
+2. **Plackett–Luce** (truco de Gumbel): convierte puntajes en órdenes de llegada aleatorios.
+3. **Monte Carlo**: simula el resto de la temporada y acumula puntos.
 
-## 1. Descripción del Proyecto
+Evolución de una calculadora determinista de escenarios mínimos, que no distingue qué tan probable es cada escenario.
 
-Este proyecto evoluciona un motor determinista de cálculo de campeonatos de Fórmula 1 hacia un **sistema híbrido determinista-probabilístico basado en Machine Learning**:
+> Resultados preliminares: solo hay 5 campeonatos de prueba (2021–2025). Ver *Limitaciones*.
 
-* **Antes (Motor Determinista):** Calcula exactamente cuántos puntos máximos quedan en disputa y qué combinaciones mínimas de posiciones necesita el Piloto A frente al Piloto B para ser campeón (ej. $4 \times \text{P1}$ y $2 \times \text{P2}$). Aunque es matemáticamente exacto, trata todos los escenarios como igual de posibles e ignora qué piloto conduce qué monoplaza, el circuito o la tasa de abandonos (DNF).
-* **Después (Motor con Machine Learning):** Conserva el motor determinista como base lógica (corte de supervivencia matemática y techo de puntos) e integra un modelo **LightGBM (`lambdarank`)** entrenado con datos históricos de la Era Híbrida (**2014–2025**, 252 Grandes Premios, 5,105 registros piloto-carrera). Los *scores* de relevancia se acoplan a una distribución de **Plackett-Luce** para simular miles de temporadas completas coherentes (sin posiciones duplicadas) mediante **Monte Carlo**, respondiendo no solo *"¿qué tiene que pasar?"*, sino *"¿qué tan probable es que pase?"*.
+## Estructura
 
----
-
-## 2. Estructura del Repositorio
-
-```text
+```
 f1_ml_predictor/
-├── data/
-│   ├── raw/
-│   │   └── f1_dataset_2014_2025.csv         # Datos crudos descargados de Jolpica/Ergast API (2014-2025)
-│   └── processed/
-│       └── f1_features_2014_2025.csv        # Matriz de 37 features temporales estrictas (sin data leakage)
-├── resultados/
-│   ├── modelos_entrenados.pkl               # Modelos LightGBM (LambdaRank y Clasificador) por ventana anual
-│   ├── fase3_metricas_ranking.csv           # Métricas por carrera: NDCG@10, NDCG@20, Spearman y Top-1 Acc
-│   ├── fase5_evolucion_campeonato.csv       # Probabilidades de título ronda por ronda (2021-2025)
-│   ├── fase5_metricas_campeonato.csv        # Evaluación Brier Score y Log-Loss contra Baselines
-│   ├── fig1_evolucion_probabilidades_2021_2025.png
-│   └── fig2_comparacion_modelos_brier_logloss.png
 ├── src/
-│   ├── config.py                            # Configuración global, rutas, semillas y sistema de puntos F1/Sprint
-│   ├── ingesta.py                           # Fase 1: Extracción y limpieza de temporadas 2014-2025
-│   ├── features.py                          # Fase 2: Ingeniería de características con ventanas móviles shift(1)
-│   ├── entrenar_modelo.py                   # Fase 3: Entrenamiento LightGBM LambdaRank vs Clasificador Base
-│   ├── simulador.py                         # Fase 4: Motor Determinista + Plackett-Luce + Monte Carlo
-│   ├── backtest.py                          # Fase 5: Backtesting histórico ronda por ronda (2021-2025)
-│   └── demo_what_if.py                      # Fase 6: Comparativa Antes/Después, casos "¿Y si...?" y gráficas
-└── README.md
+│   ├── ingesta.py            # descarga de la API Jolpica (2014-2025)
+│   ├── features.py           # variables sin fuga de información
+│   ├── config.py             # reglas de puntos por temporada, años de validación/prueba
+│   ├── definiciones.py       # listas de variables
+│   ├── entrenar_modelo.py    # fase 3: ranking (LambdaRank vs clasificador, regresor, baselines)
+│   ├── simulador.py          # motor determinista + Plackett-Luce + Monte Carlo
+│   ├── backtest.py           # fase 6: afinación en validación + backtest 2021-2025
+│   ├── api.py                # API FastAPI
+│   ├── demo_what_if.py       # demo de escenarios «¿y si...?»
+│   └── utils.py
+├── data/processed/f1_features_2014_2025.csv   # 5,105 filas x 60 columnas
+├── resultados/               # reportes, CSV, parámetros y modelos entrenados
+└── frontend/                 # panel React + Vite
 ```
 
----
+## Requisitos
 
-## 3. Instalación y Requisitos
+Versiones con las que se obtuvieron los resultados reportados:
 
-1. Clonar o ubicarse en la carpeta raíz del proyecto y crear un entorno virtual en Python 3.10+:
+| Paquete | Versión |
+|---|---|
+| Python | 3.13.7 |
+| pandas | 3.1.1 |
+| numpy | 2.5.4 |
+| lightgbm | 4.7.0 |
+| scikit-learn | 1.9.1 |
+
+Además: `scipy`, `fastapi`, `uvicorn`, `pydantic`, `matplotlib`. Para el panel: Node.js y npm.
 
 ```bash
-python -m venv venv
-# Activación en Windows:
-venv\Scripts\activate
-# Activación en Linux / macOS:
-source venv/bin/activate
+pip install pandas numpy lightgbm scikit-learn scipy fastapi uvicorn pydantic matplotlib
 ```
 
-2. Instalar las dependencias necesarias:
+## Cómo reproducir (en este orden)
+
+Desde la raíz del proyecto:
 
 ```bash
-pip install pandas numpy requests lightgbm scikit-learn scipy matplotlib
-```
-
----
-
-## 4. Guía de Ejecución Paso a Paso (Pipeline Completo)
-
-El proyecto está diseñado de forma modular para ejecutarse secuencialmente desde la terminal:
-
-### Fase 1: Ingesta y Limpieza de Datos (2014–2025)
-Descarga las 12 temporadas de la era híbrida (resultados de Carrera Principal y carreras Sprint) y verifica que las tablas de puntos de los campeonatos cuadren exactamente sin valores nulos:
-```bash
+# 1. Datos (requiere internet; API Jolpica)
 python src/ingesta.py
-```
-
-### Fase 2: Ingeniería de Características (*Strict Past-Only*)
-Calcula 37 variables predictoras usando exclusivamente información previa a cada Gran Premio (`.shift(1)`) para evitar fuga de datos (*data leakage*): forma reciente del piloto (3, 5 y 10 carreras), potencia y fiabilidad del constructor, historial en el circuito y contexto de la tabla del mundial:
-```bash
 python src/features.py
-```
 
-### Fase 3: Entrenamiento y Evaluación de Ranking (`LambdaRank` vs Clasificador)
-Ejecuta validación temporal expandible (entrenando con $[2014 \dots T-1]$ para predecir la temporada $T$ en $2021\text{–}2025$) y evalúa las predicciones de carrera con $\text{NDCG}@10$, $\text{NDCG}@20$, correlación de Spearman ($\rho$) y exactitud de ganador ($\text{Top-1 Accuracy}$):
-```bash
+# 2. Ranking y modelos por temporada (fase 3). Genera modelos_entrenados.pkl
 python src/entrenar_modelo.py
-```
 
-### Fase 4: Simulador Acoplado Plackett-Luce + Monte Carlo
-Transforma los *scores* de LightGBM en pesos de Plackett-Luce $w_i = \exp(s_i / \tau)$ y utiliza el **Gumbel-Max Trick** ($s_i / \tau + G_i$, con $G_i \sim \text{Gumbel}(0, 1)$) para muestrear $10,000$ permutaciones completas de forma vectorizada, integrando el filtro de viabilidad del motor determinista:
-```bash
-python src/simulador.py
-```
-
-### Fase 5: Backtesting Histórico de Campeonatos Ronda por Ronda
-Simula el resto de la temporada después de cada una de las 114 rondas entre 2021 y 2025 ($342,000$ temporadas simuladas en total) y calcula el **Brier Score** y **Log-Loss** frente a los dos *baselines* y al clasificador base:
-```bash
+# 3. Afinación en validación + backtest (fase 6). Semilla 42, 3000 simulaciones en prueba
 python src/backtest.py
 ```
 
-### Fase 6: Demostración "Antes vs. Después", Casos "¿Y si...?" y Gráficas
-Imprime la comparativa directa entre las condiciones mínimas del motor determinista y las probabilidades de Monte Carlo, ejecuta el análisis contrafactual (*What-If*) y exporta las gráficas en alta resolución (`.png`) dentro de `resultados/`:
+Salidas principales en `resultados/`:
+
+- `fase3_metricas_ranking.csv`: NDCG@10, NDCG@20, Spearman, Top-1.
+- `fase5_metricas_campeonato.csv`, `fase5_evolucion_campeonato.csv`, `fase6_metricas_detalle.csv`: métricas y trayectorias del campeonato.
+- `fase6_reporte.txt`: reporte completo (integridad, afinación, resultados, calibración, trayectorias, limitaciones).
+- `params_simulacion.json`: τ, efectos comunes y modelo oficial elegidos en validación.
+- `modelos_entrenados.pkl`: modelos por temporada (usado por la API).
+
+La API **carga `params_simulacion.json` al arrancar**: no lo reemplaces por el de la corrida de sensibilidad.
+
+## API y panel
+
 ```bash
-python src/demo_what_if.py
+cd src
+python api.py                      # o: uvicorn api:app --port 8000
+# en otra terminal:
+cd frontend && npm install && npm run dev
 ```
 
----
+Endpoints:
 
-## 5. Resumen de Resultados Principales
+- `GET /api/resumen-metricas`: métricas de ranking y de campeonato (global 2021–2025).
+- `GET /api/temporadas/{anio}/rondas`: rondas de una temporada.
+- `GET /api/simular-historico/{anio}/{ronda}`: probabilidades de título en ese corte (2021–2025). La respuesta incluye `modelo_usado` y `tau_usado`; con la corrida oficial deben ser `lambdarank_sin_ctx` y `3.0`.
+- `POST /api/simular-custom`: escenario libre. **Usa variables sintéticas: es ilustrativo y no está validado en el backtest.**
 
-### A. Rendimiento en Ordenamiento por Carrera (Promedio 2021–2025, 114 Grandes Premios)
+Las probabilidades del panel se recalculan en vivo (5000 simulaciones) y pueden diferir uno o dos puntos de las del reporte (3000 simulaciones, semilla 42). Para citar cifras, usa el reporte.
 
-| Modelo Evaluado | Modalidad | NDCG@10 | NDCG@20 | Spearman ($\rho$) | Top-1 Accuracy |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| 1. Baseline: Orden Puntos Campeonato | Heurística | 0.8501 | 0.9324 | 0.5934 | 47.12% |
-| 2. Baseline: Orden Parrilla de Salida | Heurística | 0.8653 | 0.9392 | 0.6283 | 54.32% |
-| 3. Clasificador Base (`LGBMClassifier`) | Futuro (Sin Parrilla) | 0.8491 | 0.9285 | 0.6012 | 44.39% |
-| **4. LightGBM `lambdarank` (Propuesto)** | **Futuro (Sin Parrilla)** | **0.8487** | **0.9300** | **0.5996** | **47.88%** |
-| 5. Clasificador Base (`LGBMClassifier`) | Pre-GP (Con Parrilla) | 0.8718 | 0.9382 | **0.6643** | 44.32% |
-| **6. LightGBM `lambdarank` (Propuesto)** | **Pre-GP (Con Parrilla)** | **0.8767** | **0.9422** | 0.6625 | **56.21%** |
+## Protocolo de evaluación
 
-### B. Calibración de Probabilidad de Campeonato (Backtesting Global 2021–2025, 114 Rondas)
+- **Entrenamiento:** ventana expansiva; para evaluar la temporada *T* se entrena con 2014 a *T* − 1.
+- **Validación (solo afinar τ y efectos comunes del simulador):** 2016–2020 (oficial).
+- **Prueba:** 2021–2025, cortes anteriores a la última carrera (109 cortes).
+- **Métricas:** −log P(campeón) (piso 0.001), Brier multiclase, NDCG@10, Spearman, calibración por tramos.
+- **Baselines:** motor determinista, líder en puntos (duro y suavizado), ritmo reciente + Monte Carlo, clasificador base + Monte Carlo.
 
-| Enfoque de Predicción de Campeonato | Brier Score ($\downarrow$) | Log-Loss ($\downarrow$) | Reducción de Error (Brier vs Determinista) |
-| :--- | :---: | :---: | :---: |
-| 1. Baseline: Motor Determinista Actual | 0.0295 | 0.1138 | Referencia (0.0%) |
-| 2. Baseline: "Gana el Líder en Puntos" | 0.0217 | 0.1988 | -26.4% |
-| 3. Clasificador Base + Monte Carlo | 0.0200 | 0.0684 | -32.2% |
-| **4. LightGBM `lambdarank` + Plackett-Luce MC** | **0.0186** | **0.0635** | **-36.9% (Mejor Modelo)** |
+### Corrida de sensibilidad
+
+La primera corrida usó validación 2018–2020. Se repitió con 2016–2020 y τ hasta 3.0, y esta segunda se adoptó como **oficial**. La primera ya se había visto en prueba; se conserva como sensibilidad en `fase6_reporte_val18_20.txt` y `params_simulacion_val18_20.json`.
+
+## Resultados (prueba 2021–2025, corrida oficial)
+
+| Modelo | −log P(campeón) | Brier multiclase |
+|---|---|---|
+| Motor determinista | 1.842 | 0.682 |
+| Líder en puntos (suavizado) | 0.738 | 0.401 |
+| Clasificador base + MC | 0.596 | 0.369 |
+| **LambdaRank (oficial) + MC** | **0.461** | **0.302** |
+| Ritmo reciente + MC | 0.672 | 0.378 |
+| Líder en puntos (duro) | 1.717 | 0.500 |
+| LambdaRank con config. v1 | 0.452 | 0.309 |
+
+Corregir el estado del campeonato en el corte redujo el −log P de 0.771 (v1) a 0.461 y el Brier de 0.427 a 0.302. ECE global: 0.0107.
+
+## Limitaciones
+
+- Solo 5 campeonatos de prueba y rondas muy autocorrelacionadas: diferencias pequeñas no son concluyentes.
+- El ritmo reciente supera al LambdaRank en 2022–2024 (temporadas dominadas) y también en validación; el LambdaRank gana en 2021 y 2025.
+- La afinación no aportó: los efectos comunes quedaron en cero y la config. v1 sin afinar (0.452) supera a la afinada (0.461).
+- τ quedó en el borde superior de su rejilla (3.0) y κ del líder suavizado en el mínimo (2): no están identificados.
+- Calibración coherente solo en los extremos; hay exceso de confianza al inicio de la temporada.
+- No se modelan cambios de piloto o equipo ni el desarrollo del coche; la vuelta rápida se simula como +1 a un piloto al azar del top 10; no se modelan GP con puntos reducidos ni los puntos dobles de 2014.
+- Las variables de contexto de campeonato quedan congeladas en el corte.
+
+## Autores
+
+Hernández Juárez Aldair, Miguel Angel Arieta Flores, Juan Pablo Moreno Cruz, Facultad de Estudios Superiores Aragón, UNAM

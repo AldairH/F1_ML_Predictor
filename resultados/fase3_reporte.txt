@@ -1,0 +1,90 @@
+
+==========================================================================================
+FASE 3 (v2): LEARNING TO RANK VS MODELOS BASE
+==========================================================================================
+Versiones: python 3.13.7 | pandas 3.1.1 | numpy 2.5.4 | lightgbm 4.7.0 | sklearn 1.9.1
+Validación (solo afinar simulador): [2016, 2017, 2018, 2019, 2020] | Test: [2021, 2022, 2023, 2024, 2025]
+Dataset: 5,105 filas x 60 columnas | temporadas 2014-2025
+
+==========================================================================================
+RESULTADOS DE RANKING (promedio macro de 5 temporadas de test, 114 GPs)
+==========================================================================================
+                                                NDCG@10  NDCG@20  Spearman_rho  Top1_Acc
+Modelo                                                                                  
+1. Baseline: Orden Puntos Campeonato             0.8501   0.9324        0.5934   47.1212
+2. Baseline: Orden Parrilla Salida               0.8653   0.9392        0.6283   54.3182
+3. Clasificador Base (Sin Parrilla)              0.8497   0.9300        0.6020   42.5758
+4. LightGBM LambdaRank (Sin Parrilla)            0.8502   0.9302        0.6023   49.7727
+5. Clasificador Base (Con Parrilla)              0.8689   0.9359        0.6617   42.5000
+6. LightGBM LambdaRank (Con Parrilla)            0.8757   0.9419        0.6621   54.5455
+7. Regresor de Posición (Con Parrilla)           0.8702   0.9382        0.6626   47.7273
+8. LambdaRank Relevancia=Puntos (Sin Parrilla)   0.8557   0.9339        0.6078   49.0152
+9. LambdaRank Relevancia=Puntos (Con Parrilla)   0.8714   0.9405        0.6653   52.6515
+
+------------------------------------------------------------------------------------------
+NDCG@10 POR TEMPORADA
+------------------------------------------------------------------------------------------
+Temporada                                        2021   2022   2023   2024   2025
+Modelo                                                                           
+1. Baseline: Orden Puntos Campeonato           0.8447 0.8337 0.8598 0.8785 0.8339
+2. Baseline: Orden Parrilla Salida             0.8580 0.8158 0.8523 0.9057 0.8948
+3. Clasificador Base (Sin Parrilla)            0.8340 0.8386 0.8629 0.8734 0.8396
+4. LightGBM LambdaRank (Sin Parrilla)          0.8426 0.8273 0.8630 0.8820 0.8358
+5. Clasificador Base (Con Parrilla)            0.8511 0.8302 0.8906 0.9034 0.8692
+6. LightGBM LambdaRank (Con Parrilla)          0.8664 0.8419 0.8830 0.9087 0.8787
+7. Regresor de Posición (Con Parrilla)         0.8604 0.8305 0.8828 0.9053 0.8720
+8. LambdaRank Relevancia=Puntos (Sin Parrilla) 0.8535 0.8438 0.8655 0.8809 0.8345
+9. LambdaRank Relevancia=Puntos (Con Parrilla) 0.8658 0.8335 0.8753 0.9086 0.8737
+
+------------------------------------------------------------------------------------------
+SPEARMAN POR TEMPORADA
+------------------------------------------------------------------------------------------
+Temporada                                        2021   2022   2023   2024   2025
+Modelo                                                                           
+1. Baseline: Orden Puntos Campeonato           0.6358 0.5530 0.5794 0.6671 0.5318
+2. Baseline: Orden Parrilla Salida             0.6486 0.5260 0.5862 0.7298 0.6511
+3. Clasificador Base (Sin Parrilla)            0.6266 0.5817 0.5923 0.6557 0.5535
+4. LightGBM LambdaRank (Sin Parrilla)          0.6194 0.5752 0.5959 0.6602 0.5608
+5. Clasificador Base (Con Parrilla)            0.6782 0.5860 0.6618 0.7338 0.6485
+6. LightGBM LambdaRank (Con Parrilla)          0.6888 0.5933 0.6478 0.7276 0.6529
+7. Regresor de Posición (Con Parrilla)         0.6843 0.5876 0.6538 0.7365 0.6506
+8. LambdaRank Relevancia=Puntos (Sin Parrilla) 0.6444 0.5806 0.6008 0.6592 0.5542
+9. LambdaRank Relevancia=Puntos (Con Parrilla) 0.6820 0.6009 0.6511 0.7352 0.6572
+
+------------------------------------------------------------------------------------------
+TOP-1 ACC (%) POR TEMPORADA  (ojo: solo 22-24 carreras por temporada, muy ruidoso)
+------------------------------------------------------------------------------------------
+Temporada                                       2021  2022  2023  2024  2025
+Modelo                                                                      
+1. Baseline: Orden Puntos Campeonato            36.4  54.5  86.4  37.5  20.8
+2. Baseline: Orden Parrilla Salida              50.0  45.5  63.6  45.8  66.7
+3. Clasificador Base (Sin Parrilla)             40.9  31.8  81.8  37.5  20.8
+4. LightGBM LambdaRank (Sin Parrilla)           50.0  54.5  81.8  37.5  25.0
+5. Clasificador Base (Con Parrilla)             45.5  18.2  86.4  33.3  29.2
+6. LightGBM LambdaRank (Con Parrilla)           50.0  40.9  81.8  41.7  58.3
+7. Regresor de Posición (Con Parrilla)          54.5  31.8  77.3  37.5  37.5
+8. LambdaRank Relevancia=Puntos (Sin Parrilla)  40.9  63.6  86.4  33.3  20.8
+9. LambdaRank Relevancia=Puntos (Con Parrilla)  54.5  31.8  72.7  41.7  62.5
+
+------------------------------------------------------------------------------------------
+CUANTAS TEMPORADAS GANA EL RANKER AL CLASIFICADOR (mismo conjunto de features)
+------------------------------------------------------------------------------------------
+  Con parrilla: NDCG@10 gana en 4/5 temporadas | Spearman gana en 3/5 temporadas
+  Sin parrilla: NDCG@10 gana en 3/5 temporadas | Spearman gana en 3/5 temporadas
+
+------------------------------------------------------------------------------------------
+TOP 10 FEATURES POR GANANCIA (ranker_full, modelo de 2025)
+------------------------------------------------------------------------------------------
+parrilla                    46.12 %
+piloto_pts_media_10         14.68 %
+piloto_pts_media_5          10.53 %
+equipo_pts_media_5           7.47 %
+equipo_parrilla_media_5      3.64 %
+ratio_puntos_lider           2.28 %
+parrilla_vs_media_piloto     1.57 %
+equipo_parrilla_media_3      1.37 %
+piloto_parrilla_media_5      1.34 %
+piloto_pts_media_3           1.29 %
+
+Modelos guardados en: D:\Backup 2\Escritorio\Universidad\NOVENO_SEMESTRE\Machine Learning\ProyectoFinal\f1_ml_predictor\resultados\modelos_entrenados.pkl
+Métricas en        : D:\Backup 2\Escritorio\Universidad\NOVENO_SEMESTRE\Machine Learning\ProyectoFinal\f1_ml_predictor\resultados\fase3_metricas_ranking.csv

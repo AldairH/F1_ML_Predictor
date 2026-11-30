@@ -1,233 +1,228 @@
 # src/entrenar_modelo.py
+"""
+FASE 3 (v2): Learning to Rank vs modelos base.
+
+Cambios respecto a v1:
+  * Se entrenan también las temporadas de VALIDACION (2018-2020) para poder afinar el simulador
+    sin tocar las temporadas de test (2021-2025).
+  * Variantes extra del ranker: (a) sin contexto de campeonato, (b) relevancia = puntos de F1.
+  * Baseline extra más justo: regresor de posición final (el clasificador de "terminar en puntos"
+    no está diseñado para ordenar a los 20 pilotos).
+  * subsample_freq=1: en LightGBM `subsample` no hace nada si subsample_freq=0.
+  * Reporte de texto autocontenido en resultados/fase3_reporte.txt
+"""
 import pickle
+import sys
 import warnings
+
 import numpy as np
 import pandas as pd
-from lightgbm import LGBMRanker, LGBMClassifier
-from sklearn.metrics import ndcg_score
+from lightgbm import LGBMClassifier, LGBMRanker, LGBMRegressor
 from scipy.stats import spearmanr
+from sklearn.metrics import ndcg_score
 
-from config import DIR_DATA_PROCESSED, DIR_RESULTADOS, RANDOM_SEED
+from config import (
+    ANIOS_TEST,
+    ANIOS_VALIDACION,
+    DIR_DATA_PROCESSED,
+    DIR_RESULTADOS,
+    PUNTOS_CARRERA,
+    RANDOM_SEED,
+)
+from definiciones import FEATURES_FUTURO, FEATURES_FUTURO_SIN_CTX
 from features import FEATURES_MODELO
+from utils import capturar_reporte, progreso, titulo
 
 warnings.filterwarnings("ignore")
 
-# Features para simular carreras futuras donde aún no se corre la Qualy del sábado
-FEATURES_FUTURO = [
-    f for f in FEATURES_MODELO if f not in ("parrilla", "parrilla_vs_media_piloto")
-]
-
-ANIOS_EVALUACION = [2021, 2022, 2023, 2024, 2025]
+PARAMS_LGBM = dict(
+    n_estimators=150,
+    learning_rate=0.03,
+    num_leaves=15,
+    max_depth=4,
+    min_child_samples=25,
+    subsample=0.8,
+    subsample_freq=1,      # <- sin esto, subsample=0.8 era ignorado por LightGBM
+    colsample_bytree=0.8,
+    reg_alpha=1.0,
+    reg_lambda=2.0,
+    random_state=RANDOM_SEED,
+    n_jobs=-1,
+    verbose=-1,
+)
+LABEL_GAIN_PUNTOS = list(range(31))  # ganancia lineal en puntos (default de LightGBM es 2^i - 1)
 
 
 def obtener_grupos_carrera(df: pd.DataFrame) -> np.ndarray:
-    """Devuelve el conteo de pilotos por cada carrera para LightGBM lambdarank."""
     return df.groupby("race_id", sort=False).size().to_numpy()
 
 
+def relevancia_puntos(df: pd.DataFrame) -> np.ndarray:
+    """Relevancia = puntos de carrera que correspondían a la posición final (0 si DNF)."""
+    tabla = np.array(PUNTOS_CARRERA, dtype=int)
+    pos = np.clip(df["posicion_final"].to_numpy(), 1, len(tabla)) - 1
+    return np.where(df["dnf"].to_numpy() == 1, 0, tabla[pos]).astype(int)
+
+
 def evaluar_predicciones_carrera(df_test: pd.DataFrame, col_score: str) -> dict:
-    """
-    Calcula NDCG@10, NDCG@20, Correlación de Spearman y Top-1 Accuracy
-    promediados carrera por carrera.
-    """
-    ndcg_10_list = []
-    ndcg_20_list = []
-    spearman_list = []
-    top1_aciertos = 0
-
-    for _, grupo in df_test.groupby("race_id", sort=False):
-        y_rel = grupo["target_relevancia"].to_numpy().reshape(1, -1)
-        scores = grupo[col_score].to_numpy().reshape(1, -1)
-
-        # NDCG (usa las ganancias de relevancia reales vs los scores predichos)
-        ndcg_10_list.append(ndcg_score(y_rel, scores, k=10))
-        ndcg_20_list.append(ndcg_score(y_rel, scores, k=20))
-
-        # Correlación de Spearman entre orden predicho (-score) y posición final real
-        pos_real = grupo["posicion_final"].to_numpy()
-        rho, _ = spearmanr(-grupo[col_score].to_numpy(), pos_real)
+    ndcg_10, ndcg_20, spearman, top1 = [], [], [], 0
+    for _, g in df_test.groupby("race_id", sort=False):
+        y_rel = g["target_relevancia"].to_numpy().reshape(1, -1)
+        sc = g[col_score].to_numpy().reshape(1, -1)
+        ndcg_10.append(ndcg_score(y_rel, sc, k=10))
+        ndcg_20.append(ndcg_score(y_rel, sc, k=20))
+        rho, _ = spearmanr(-g[col_score].to_numpy(), g["posicion_final"].to_numpy())
         if not np.isnan(rho):
-            spearman_list.append(rho)
-
-        # ¿El piloto con mayor score ganó realmente la carrera (P1)?
-        idx_pred_ganador = grupo[col_score].idxmax()
-        if grupo.loc[idx_pred_ganador, "posicion_final"] == 1:
-            top1_aciertos += 1
-
-    total_carreras = df_test["race_id"].nunique()
+            spearman.append(rho)
+        if g.loc[g[col_score].idxmax(), "posicion_final"] == 1:
+            top1 += 1
+    n = df_test["race_id"].nunique()
     return {
-        "NDCG@10": np.mean(ndcg_10_list),
-        "NDCG@20": np.mean(ndcg_20_list),
-        "Spearman_rho": np.mean(spearman_list),
-        "Top1_Acc": (top1_aciertos / total_carreras) * 100.0,
+        "NDCG@10": float(np.mean(ndcg_10)),
+        "NDCG@20": float(np.mean(ndcg_20)),
+        "Spearman_rho": float(np.mean(spearman)),
+        "Top1_Acc": top1 / n * 100.0,
     }
 
 
-def entrenar_ranker(df_train: pd.DataFrame, features: list) -> LGBMRanker:
-    """Entrena el modelo Learning to Rank (LightGBM con objetivo lambdarank)."""
-    grupos_train = obtener_grupos_carrera(df_train)
-    ranker = LGBMRanker(
-        objective="lambdarank",
-        metric="ndcg",
-        ndcg_eval_at=[5, 10],
-        n_estimators=150,
-        learning_rate=0.03,
-        num_leaves=15,
-        max_depth=4,
-        min_child_samples=25,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=1.0,
-        reg_lambda=2.0,
-        random_state=RANDOM_SEED,
-        n_jobs=-1,
-        verbose=-1,
-    )
-    ranker.fit(
-        df_train[features],
-        df_train["target_relevancia"],
-        group=grupos_train,
-    )
-    return ranker
+def entrenar_ranker(df_train, features, relevancia="posicion"):
+    y = relevancia_puntos(df_train) if relevancia == "puntos" else df_train["target_relevancia"]
+    extra = {"label_gain": LABEL_GAIN_PUNTOS} if relevancia == "puntos" else {}
+    r = LGBMRanker(objective="lambdarank", metric="ndcg", **PARAMS_LGBM, **extra)
+    r.fit(df_train[features], y, group=obtener_grupos_carrera(df_train))
+    return r
 
 
-def entrenar_clasificador_base(df_train: pd.DataFrame, features: list) -> LGBMClassifier:
-    """Entrena un modelo base de clasificación (probabilidad de terminar en Top 10 / Puntos)."""
-    clf = LGBMClassifier(
-        objective="binary",
-        n_estimators=150,
-        learning_rate=0.03,
-        num_leaves=15,
-        max_depth=4,
-        min_child_samples=25,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=1.0,
-        reg_lambda=2.0,
-        random_state=RANDOM_SEED,
-        n_jobs=-1,
-        verbose=-1,
-    )
+def entrenar_clasificador_base(df_train, features):
+    clf = LGBMClassifier(objective="binary", **PARAMS_LGBM)
     clf.fit(df_train[features], df_train["target_puntos"])
     return clf
 
 
+def entrenar_regresor_posicion(df_train, features):
+    reg = LGBMRegressor(objective="regression", **PARAMS_LGBM)
+    reg.fit(df_train[features], df_train["pos_ajustada"])
+    return reg
+
+
+def _seguro(nombre, fn):
+    """Si una variante falla (p. ej. versión de LightGBM), se omite sin tumbar todo el script."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        print(f"[AVISO] No se pudo entrenar '{nombre}': {type(e).__name__}: {e}")
+        return None
+
+
+def entrenar_modelos_anio(df, anio, completo):
+    df_train = df[df["temporada"] < anio]
+    m = {
+        "features_full": FEATURES_MODELO,
+        "features_futuro": FEATURES_FUTURO,
+        "features_sin_ctx": FEATURES_FUTURO_SIN_CTX,
+        "n_filas_train": len(df_train),
+        "ranker_futuro": entrenar_ranker(df_train, FEATURES_FUTURO),
+        "ranker_sin_ctx_futuro": entrenar_ranker(df_train, FEATURES_FUTURO_SIN_CTX),
+        "ranker_pts_futuro": _seguro(
+            "ranker_pts_futuro", lambda: entrenar_ranker(df_train, FEATURES_FUTURO, "puntos")
+        ),
+        "clf_futuro": entrenar_clasificador_base(df_train, FEATURES_FUTURO),
+    }
+    if completo:
+        m["ranker_full"] = entrenar_ranker(df_train, FEATURES_MODELO)
+        m["clf_full"] = entrenar_clasificador_base(df_train, FEATURES_MODELO)
+        m["regresor_full"] = entrenar_regresor_posicion(df_train, FEATURES_MODELO)
+        m["ranker_pts_full"] = _seguro(
+            "ranker_pts_full", lambda: entrenar_ranker(df_train, FEATURES_MODELO, "puntos")
+        )
+    return m
+
+
 def ejecutar_experimentos():
-    print("=" * 72)
-    print("INICIANDO FASE 3: LEARNING TO RANK (LAMBDARANK) VS MODELOS BASE")
-    print("=" * 72)
+    titulo("FASE 3 (v2): LEARNING TO RANK VS MODELOS BASE")
+    import lightgbm, sklearn  # noqa: E401
+    print(f"Versiones: python {sys.version.split()[0]} | pandas {pd.__version__} | numpy {np.__version__} "
+          f"| lightgbm {lightgbm.__version__} | sklearn {sklearn.__version__}")
+    print(f"Validación (solo afinar simulador): {ANIOS_VALIDACION} | Test: {ANIOS_TEST}")
 
-    ruta_datos = DIR_DATA_PROCESSED / "f1_features_2014_2025.csv"
-    df = pd.read_csv(ruta_datos)
+    df = pd.read_csv(DIR_DATA_PROCESSED / "f1_features_2014_2025.csv")
     df = df.sort_values(["temporada", "ronda", "posicion_final"]).reset_index(drop=True)
+    print(f"Dataset: {df.shape[0]:,} filas x {df.shape[1]} columnas | temporadas {df['temporada'].min()}-{df['temporada'].max()}")
 
-    resultados_globales = []
-    modelos_guardados = {}
+    modelos, filas = {}, []
+    for anio in ANIOS_VALIDACION + ANIOS_TEST:
+        es_test = anio in ANIOS_TEST
+        progreso(f"-> Entrenando modelos para {anio} (train 2014-{anio-1})...")
+        modelos[anio] = entrenar_modelos_anio(df, anio, completo=es_test)
+        if not es_test:
+            continue
 
-    for anio_test in ANIOS_EVALUACION:
-        df_train = df[df["temporada"] < anio_test].copy()
-        df_test = df[df["temporada"] == anio_test].copy()
-
-        print(f"-> Backtest Ranking {anio_test} (Train: 2014-{anio_test-1}, {len(df_train):,} filas | Test: {anio_test}, {df_test['race_id'].nunique()} GPs)...")
-
-        # 1. Baselines Heurísticos en Test
-        df_test["score_base_puntos"] = df_test["puntos_acum_previos"] - (df_test["piloto_pos_media_5"] * 0.01)
-        df_test["score_base_parrilla"] = -df_test["parrilla"]
-
-        # 2. Escenario A: Pre-GP (Con Parrilla de salida conocida - 37 features)
-        ranker_full = entrenar_ranker(df_train, FEATURES_MODELO)
-        clf_full = entrenar_clasificador_base(df_train, FEATURES_MODELO)
-
-        df_test["score_lambdarank_full"] = ranker_full.predict(df_test[FEATURES_MODELO])
-        df_test["score_clf_full"] = clf_full.predict_proba(df_test[FEATURES_MODELO])[:, 1]
-
-        # 3. Escenario B: Simulación Futura / Monte Carlo (Sin Parrilla del día - 35 features)
-        ranker_futuro = entrenar_ranker(df_train, FEATURES_FUTURO)
-        clf_futuro = entrenar_clasificador_base(df_train, FEATURES_FUTURO)
-
-        df_test["score_lambdarank_futuro"] = ranker_futuro.predict(df_test[FEATURES_FUTURO])
-        df_test["score_clf_futuro"] = clf_futuro.predict_proba(df_test[FEATURES_FUTURO])[:, 1]
-
-        # Guardar modelos de esta ventana temporal para Fase 4 y Fase 5
-        modelos_guardados[anio_test] = {
-            "ranker_full": ranker_full,
-            "clf_full": clf_full,
-            "ranker_futuro": ranker_futuro,
-            "clf_futuro": clf_futuro,
-            "features_full": FEATURES_MODELO,
-            "features_futuro": FEATURES_FUTURO,
-        }
-
-        # Evaluar todos los enfoques en la temporada anio_test
-        mapa_modelos = [
-            ("1. Baseline: Orden Puntos Campeonato", "score_base_puntos", "Heurística"),
-            ("2. Baseline: Orden Parrilla Salida", "score_base_parrilla", "Heurística"),
-            ("3. Clasificador Base (Sin Parrilla)", "score_clf_futuro", "Futuro (Monte Carlo)"),
-            ("4. LightGBM LambdaRank (Sin Parrilla)", "score_lambdarank_futuro", "Futuro (Monte Carlo)"),
-            ("5. Clasificador Base (Con Parrilla)", "score_clf_full", "Pre-GP (Domingo)"),
-            ("6. LightGBM LambdaRank (Con Parrilla)", "score_lambdarank_full", "Pre-GP (Domingo)"),
+        d = df[df["temporada"] == anio].copy()
+        M = modelos[anio]
+        d["s_puntos"] = d["puntos_acum_previos"] - d["piloto_pos_media_5"] * 0.01
+        d["s_parrilla"] = -d["parrilla"]
+        d["s_clf_fut"] = M["clf_futuro"].predict_proba(d[FEATURES_FUTURO])[:, 1]
+        d["s_lr_fut"] = M["ranker_futuro"].predict(d[FEATURES_FUTURO])
+        d["s_clf_full"] = M["clf_full"].predict_proba(d[FEATURES_MODELO])[:, 1]
+        d["s_lr_full"] = M["ranker_full"].predict(d[FEATURES_MODELO])
+        d["s_reg_full"] = -M["regresor_full"].predict(d[FEATURES_MODELO])
+        mapa = [
+            ("1. Baseline: Orden Puntos Campeonato", "s_puntos", "Heurística"),
+            ("2. Baseline: Orden Parrilla Salida", "s_parrilla", "Heurística"),
+            ("3. Clasificador Base (Sin Parrilla)", "s_clf_fut", "Futuro (Monte Carlo)"),
+            ("4. LightGBM LambdaRank (Sin Parrilla)", "s_lr_fut", "Futuro (Monte Carlo)"),
+            ("5. Clasificador Base (Con Parrilla)", "s_clf_full", "Pre-GP (Domingo)"),
+            ("6. LightGBM LambdaRank (Con Parrilla)", "s_lr_full", "Pre-GP (Domingo)"),
+            ("7. Regresor de Posición (Con Parrilla)", "s_reg_full", "Pre-GP (Domingo)"),
         ]
+        if M["ranker_pts_futuro"] is not None:
+            d["s_lrp_fut"] = M["ranker_pts_futuro"].predict(d[FEATURES_FUTURO])
+            mapa.append(("8. LambdaRank Relevancia=Puntos (Sin Parrilla)", "s_lrp_fut", "Futuro (Monte Carlo)"))
+        if M["ranker_pts_full"] is not None:
+            d["s_lrp_full"] = M["ranker_pts_full"].predict(d[FEATURES_MODELO])
+            mapa.append(("9. LambdaRank Relevancia=Puntos (Con Parrilla)", "s_lrp_full", "Pre-GP (Domingo)"))
+        for nombre, col, modalidad in mapa:
+            filas.append({"Temporada": anio, "Modalidad": modalidad, "Modelo": nombre,
+                          **evaluar_predicciones_carrera(d, col)})
 
-        for nombre_mod, col_sc, modalidad in mapa_modelos:
-            metricas = evaluar_predicciones_carrera(df_test, col_sc)
-            resultados_globales.append({
-                "Temporada": anio_test,
-                "Modalidad": modalidad,
-                "Modelo": nombre_mod,
-                **metricas,
-            })
+    res = pd.DataFrame(filas)
+    res.to_csv(DIR_RESULTADOS / "fase3_metricas_ranking.csv", index=False)
+    with open(DIR_RESULTADOS / "modelos_entrenados.pkl", "wb") as f:
+        pickle.dump(modelos, f)
 
-    df_res = pd.DataFrame(resultados_globales)
-    ruta_csv_metricas = DIR_RESULTADOS / "fase3_metricas_ranking.csv"
-    df_res.to_csv(ruta_csv_metricas, index=False)
+    n_gp = df[df["temporada"].isin(ANIOS_TEST)]["race_id"].nunique()
+    titulo(f"RESULTADOS DE RANKING (promedio macro de {len(ANIOS_TEST)} temporadas de test, {n_gp} GPs)")
+    macro = res.groupby("Modelo")[["NDCG@10", "NDCG@20", "Spearman_rho", "Top1_Acc"]].mean()
+    print(macro.to_string(float_format=lambda x: f"{x:8.4f}"))
 
-    ruta_pkl_modelos = DIR_RESULTADOS / "modelos_entrenados.pkl"
-    with open(ruta_pkl_modelos, "wb") as f:
-        pickle.dump(modelos_guardados, f)
+    titulo("NDCG@10 POR TEMPORADA", ch="-")
+    print(res.pivot(index="Modelo", columns="Temporada", values="NDCG@10").to_string(float_format=lambda x: f"{x:.4f}"))
+    titulo("SPEARMAN POR TEMPORADA", ch="-")
+    print(res.pivot(index="Modelo", columns="Temporada", values="Spearman_rho").to_string(float_format=lambda x: f"{x:.4f}"))
+    titulo("TOP-1 ACC (%) POR TEMPORADA  (ojo: solo 22-24 carreras por temporada, muy ruidoso)", ch="-")
+    print(res.pivot(index="Modelo", columns="Temporada", values="Top1_Acc").to_string(float_format=lambda x: f"{x:.1f}"))
 
-    # Imprimir Reporte Consolidado
-    print("\n" + "=" * 72)
-    print("REPORTE DE DIAGNÓSTICO - FASE 3 (EVALUACIÓN LEARNING TO RANK 2021-2025)")
-    print("=" * 72)
-    resumen = (
-        df_res.groupby("Modelo", as_index=False)[["NDCG@10", "NDCG@20", "Spearman_rho", "Top1_Acc"]]
-        .mean()
-        .sort_values("Modelo")
-    )
-    print("\n--- Promedio Macro en 5 Temporadas de Prueba (2021-2025, 114 Grandes Premios) ---")
-    print(f"{'Modelo':<40} | {'NDCG@10':>8} | {'NDCG@20':>8} | {'Spearman':>8} | {'Top-1 Acc':>9}")
-    print("-" * 72)
-    for _, row in resumen.iterrows():
-        print(
-            f"{row['Modelo']:<40} | {row['NDCG@10']:>8.4f} | {row['NDCG@20']:>8.4f} | "
-            f"{row['Spearman_rho']:>8.4f} | {row['Top1_Acc']:>8.2f}%"
-        )
+    titulo("CUANTAS TEMPORADAS GANA EL RANKER AL CLASIFICADOR (mismo conjunto de features)", ch="-")
+    pv = res.pivot(index="Temporada", columns="Modelo", values="NDCG@10")
+    ps = res.pivot(index="Temporada", columns="Modelo", values="Spearman_rho")
+    for etiqueta, a, b in [("Con parrilla", "6. LightGBM LambdaRank (Con Parrilla)", "5. Clasificador Base (Con Parrilla)"),
+                           ("Sin parrilla", "4. LightGBM LambdaRank (Sin Parrilla)", "3. Clasificador Base (Sin Parrilla)")]:
+        print(f"  {etiqueta}: NDCG@10 gana en {(pv[a] > pv[b]).sum()}/{len(pv)} temporadas | "
+              f"Spearman gana en {(ps[a] > ps[b]).sum()}/{len(ps)} temporadas")
 
-    print("\n--- Desglose por Temporada: LightGBM LambdaRank (Con Parrilla vs Sin Parrilla) ---")
-    for anio in ANIOS_EVALUACION:
-        sub_full = df_res[(df_res["Temporada"] == anio) & (df_res["Modelo"].str.contains("6."))].iloc[0]
-        sub_fut = df_res[(df_res["Temporada"] == anio) & (df_res["Modelo"].str.contains("4."))].iloc[0]
-        print(
-            f"  {anio} -> [Con Parrilla] NDCG@10: {sub_full['NDCG@10']:.4f}, Spearman: {sub_full['Spearman_rho']:.4f} | "
-            f"[Sin Parrilla] NDCG@10: {sub_fut['NDCG@10']:.4f}, Spearman: {sub_fut['Spearman_rho']:.4f}"
-        )
+    titulo("TOP 10 FEATURES POR GANANCIA (ranker_full, modelo de 2025)", ch="-")
+    try:
+        rk = modelos[2025]["ranker_full"]
+        imp = pd.Series(rk.booster_.feature_importance(importance_type="gain"), index=FEATURES_MODELO)
+        print((imp / imp.sum() * 100).sort_values(ascending=False).head(10).to_string(float_format=lambda x: f"{x:6.2f} %"))
+    except Exception as e:  # noqa: BLE001
+        print(f"(no disponible: {type(e).__name__})")
 
-    # Importancia de variables del último modelo entrenado (2025)
-    print("\n--- Top 10 Variables Más Importantes en LightGBM LambdaRank (Ganancia) ---")
-    rk_2025 = modelos_guardados[2025]["ranker_full"]
-    imp = pd.Series(
-        rk_2025.booster_.feature_importance(importance_type="gain"),
-        index=FEATURES_MODELO,
-    ).sort_values(ascending=False)
-    imp_pct = (imp / imp.sum()) * 100.0
-    for feat, val in imp_pct.head(10).items():
-        print(f"  {feat:<28} : {val:>6.2f}% de ganancia total")
-
-    print("-" * 72)
-    print(f"Modelos guardados en  : {ruta_pkl_modelos}")
-    print(f"Métricas guardadas en : {ruta_csv_metricas}")
-    print("=" * 72)
+    print(f"\nModelos guardados en: {DIR_RESULTADOS / 'modelos_entrenados.pkl'}")
+    print(f"Métricas en        : {DIR_RESULTADOS / 'fase3_metricas_ranking.csv'}")
 
 
 if __name__ == "__main__":
-    ejecutar_experimentos()
+    with capturar_reporte(DIR_RESULTADOS / "fase3_reporte.txt"):
+        ejecutar_experimentos()
+    print(f"\n>>> Reporte guardado en {DIR_RESULTADOS / 'fase3_reporte.txt'}", file=sys.stderr)

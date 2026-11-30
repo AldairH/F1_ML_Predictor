@@ -1,0 +1,204 @@
+
+==========================================================================================
+REPORTE FASE 6 (v2): AFINACION EN VALIDACION + BACKTEST 2021-2025
+==========================================================================================
+Versiones: python 3.13.7 | pandas 3.1.1 | numpy 2.5.4 | lightgbm 4.7.0 | sklearn 1.9.1
+Validación (afinar tau/sigmas): [2016, 2017, 2018, 2019, 2020], 48 cortes | Test: [2021, 2022, 2023, 2024, 2025]
+Grid: 112 combinaciones | n_sim tuning=800 | n_sim test=3000 | semilla=42
+Métricas sobre cortes antes de la última carrera de cada temporada (después no hay incertidumbre).
+Piso de probabilidad en log-score: 0.001 (igual para todos los modelos).
+
+------------------------------------------------------------------------------------------
+1. CHEQUEOS DE INTEGRIDAD
+------------------------------------------------------------------------------------------
+  2021: 22 GP | campeón por puntos: Max Verstappen (395.5) | 2º: Lewis Hamilton (387.5)
+  2022: 22 GP | campeón por puntos: Max Verstappen (454.0) | 2º: Charles Leclerc (308.0)
+  2023: 22 GP | campeón por puntos: Max Verstappen (575.0) | 2º: Sergio Pérez (285.0)
+  2024: 24 GP | campeón por puntos: Max Verstappen (437.0) | 2º: Lando Norris (374.0)
+  2025: 24 GP | campeón por puntos: Lando Norris (423.0) | 2º: Max Verstappen (421.0)
+  Suma de probabilidades por ronda: min=1.0000 max=1.0000 (esperado 1.0000)
+  Masa de probabilidad en pilotos matemáticamente eliminados [determinista]: max=0.0000
+  Masa de probabilidad en pilotos matemáticamente eliminados [lider duro]: max=0.0000
+  Masa de probabilidad en pilotos matemáticamente eliminados [lider suave]: max=0.0000
+  Masa de probabilidad en pilotos matemáticamente eliminados [ritmo MC]: max=0.0000
+  Masa de probabilidad en pilotos matemáticamente eliminados [clasificador MC]: max=0.0000
+  Masa de probabilidad en pilotos matemáticamente eliminados [lambdarank MC (oficial)]: max=0.0000
+  Veces que el campeón real aparece como matemáticamente eliminado: 0 (esperado 0)
+  Test de invariancia al futuro (los scores NO deben cambiar si se mezclan los resultados posteriores al corte):
+    2021 (corte R11): max|dScore| = 0.00e+00  -> OK
+    2022 (corte R11): max|dScore| = 0.00e+00  -> OK
+    2023 (corte R11): max|dScore| = 0.00e+00  -> OK
+    2024 (corte R12): max|dScore| = 0.00e+00  -> OK
+    2025 (corte R12): max|dScore| = 0.00e+00  -> OK
+
+------------------------------------------------------------------------------------------
+2. AFINACION EN VALIDACION (NLL medio del campeón, menor es mejor)
+------------------------------------------------------------------------------------------
+  Referencia: NLL=ln(20)=3.00 equivale a repartir igual entre 20 pilotos.
+                                         modelo  NLL_val_mejor  NLL_val_config_v1  NLL_val_mejor_sin_sigmas   tau  s_eq_temp  s_pil_temp  s_eq_gp
+                          LambdaRank (original)          0.517              0.627                     0.517 3.000      0.000       0.000    0.000
+        LambdaRank (sin contexto de campeonato)          0.481              0.519                     0.481 3.000      0.000       0.000    0.000
+               LambdaRank (relevancia = puntos)          0.531              0.639                     0.531 3.000      0.000       0.000    0.000
+                              Clasificador base          0.573              0.712                     0.573 3.000      0.000       0.000    0.000
+Baseline ritmo reciente (media de puntos 10 GP)          0.297              0.364                     0.299 0.250      0.000       0.300    0.000
+  Líder suavizado: NLL_val por kappa = 2:0.590, 4:0.652, 6:0.776, 8:0.899, 12:1.113, 16:1.282, 24:1.518 -> kappa elegido = 2
+  Modelo oficial (mejor ranker en VALIDACION): LambdaRank (sin contexto de campeonato)
+
+------------------------------------------------------------------------------------------
+3. RESULTADO PRINCIPAL EN TEST (2021-2025)
+------------------------------------------------------------------------------------------
+                                                                     NLL_campeon  Brier_multiclase  P_media_campeon_%  Top1_1a_mitad_%  Top1_total_%
+Modelo                                                                                                                                              
+1. Baseline: Motor Determinista Actual                                     1.842             0.682             27.757           68.421        74.312
+2. Baseline: Líder en Puntos (suavizado)                                   0.738             0.401             68.726           68.421        74.312
+3. Clasificador Base + Monte Carlo                                         0.596             0.369             66.037           64.912        70.642
+4. LightGBM LambdaRank + Plackett-Luce MC                                  0.461             0.302             70.711           68.421        72.477
+5. Baseline: Ritmo Reciente + Monte Carlo                                  0.672             0.378             72.088           64.912        71.560
+6. Baseline: Líder en Puntos (duro)                                        1.717             0.500             74.771           68.421        74.312
+7. Variante LambdaRank (original) + MC                                     0.497             0.324             69.781           64.912        70.642
+7. Variante LambdaRank (sin contexto de campeonato) + MC                   0.461             0.302             70.711           68.421        72.477
+7. Variante LambdaRank (relevancia = puntos) + MC                          0.518             0.335             69.094           66.667        71.560
+8. LambdaRank oficial con config v1 (tau=1.15, sin efectos comunes)        0.452             0.309             74.187           77.193        77.064
+
+  NLL del campeón por temporada:
+Periodo                                                              2021  2022  2023  2024  2025
+Modelo                                                                                           
+1. Baseline: Motor Determinista Actual                              1.980 1.786 1.499 1.909 2.015
+2. Baseline: Líder en Puntos (suavizado)                            0.618 0.850 0.156 0.154 1.859
+3. Clasificador Base + Monte Carlo                                  0.945 0.666 0.164 0.150 1.052
+4. LightGBM LambdaRank + Plackett-Luce MC                           0.887 0.339 0.097 0.074 0.902
+5. Baseline: Ritmo Reciente + Monte Carlo                           2.059 0.170 0.015 0.015 1.122
+6. Baseline: Líder en Puntos (duro)                                 2.336 1.645 0.000 0.000 4.505
+7. Variante LambdaRank (original) + MC                              0.844 0.501 0.119 0.084 0.933
+7. Variante LambdaRank (relevancia = puntos) + MC                   0.897 0.533 0.131 0.084 0.944
+7. Variante LambdaRank (sin contexto de campeonato) + MC            0.887 0.339 0.097 0.074 0.902
+8. LambdaRank oficial con config v1 (tau=1.15, sin efectos comunes) 1.113 0.199 0.043 0.057 0.846
+
+  Temporadas (de 5) donde el modelo 4 tiene MENOR NLL que cada alternativa:
+    vs 1. Baseline: Motor Determinista Actual                                : 5/5
+    vs 2. Baseline: Líder en Puntos (suavizado)                              : 4/5
+    vs 3. Clasificador Base + Monte Carlo                                    : 5/5
+    vs 5. Baseline: Ritmo Reciente + Monte Carlo                             : 2/5
+    vs 6. Baseline: Líder en Puntos (duro)                                   : 3/5
+    vs 7. Variante LambdaRank (original) + MC                                : 4/5
+    vs 7. Variante LambdaRank (relevancia = puntos) + MC                     : 5/5
+    vs 8. LambdaRank oficial con config v1 (tau=1.15, sin efectos comunes)   : 1/5
+
+  NLL del campeón por tramo de temporada (cortes agrupados por % de temporada ya corrido):
+tramo                                      0-25%  25-50%  50-75%  75-100%
+1. Baseline: Motor Determinista Actual     2.913   2.541   1.331    0.399
+2. Baseline: Líder en Puntos (suavizado)   1.404   0.458   0.908    0.171
+3. Clasificador Base + Monte Carlo         1.176   0.513   0.503    0.168
+4. LightGBM LambdaRank + Plackett-Luce MC  0.765   0.402   0.485    0.176
+5. Baseline: Ritmo Reciente + Monte Carlo  1.387   0.501   0.608    0.175
+6. Baseline: Líder en Puntos (duro)        2.814   1.612   2.047    0.304
+8. cfg v1                                  0.668   0.372   0.574    0.182
+
+------------------------------------------------------------------------------------------
+4. ANTES (v1) VS DESPUES (v2): MISMO PROTOCOLO, MISMOS CORTES
+------------------------------------------------------------------------------------------
+tramo                         0-25%  25-50%  50-75%  75-100%  GLOBAL  Brier_multi
+v1 LambdaRank + MC            1.848   0.484   0.566    0.174   0.771        0.427
+v1 Clasificador + MC          2.013   0.551   0.643    0.186   0.852        0.461
+v2 LambdaRank + MC (oficial)  0.765   0.402   0.485    0.176   0.461        0.302
+v2 Clasificador + MC          1.176   0.513   0.503    0.168   0.596        0.369
+
+------------------------------------------------------------------------------------------
+5. CALIBRACION (todas las filas piloto-corte; p_media debe parecerse a frec_obs)
+------------------------------------------------------------------------------------------
+
+  [v2 oficial, todos los cortes]  ECE=0.0107
+                       n  p_media  frec_obs
+prob_lambdarank_mc                         
+(-1e-09, 0.02]      2039    0.000     0.000
+(0.02, 0.1]           67    0.048     0.000
+(0.1, 0.3]            41    0.171     0.244
+(0.3, 0.5]            39    0.405     0.615
+(0.5, 0.7]            28    0.596     0.357
+(0.7, 0.9]            28    0.800     0.750
+(0.9, 1.0]            44    0.977     1.000
+
+  [v2 oficial, solo primera mitad]  ECE=0.0107
+                       n  p_media  frec_obs
+prob_lambdarank_mc                         
+(-1e-09, 0.02]      1004    0.001     0.000
+(0.02, 0.1]           54    0.046     0.000
+(0.1, 0.3]            33    0.160     0.182
+(0.3, 0.5]            28    0.413     0.571
+(0.5, 0.7]            17    0.586     0.412
+(0.7, 0.9]            19    0.807     0.842
+(0.9, 1.0]            12    0.963     1.000
+
+  [v1 LambdaRank, todos los cortes]  ECE=0.0147
+                       n  p_media  frec_obs
+prob_lambdarank_mc                         
+(-1e-09, 0.02]      2220    0.000     0.002
+(0.02, 0.1]           11    0.050     0.182
+(0.1, 0.3]            30    0.192     0.433
+(0.3, 0.5]            33    0.387     0.515
+(0.5, 0.7]            27    0.604     0.444
+(0.7, 0.9]            25    0.793     0.440
+(0.9, 1.0]            54    0.991     0.907
+
+  [v1 LambdaRank, solo primera mitad]  ECE=0.0181
+                       n  p_media  frec_obs
+prob_lambdarank_mc                         
+(-1e-09, 0.02]      1150    0.000     0.004
+(0.02, 0.1]            7    0.048     0.286
+(0.1, 0.3]            19    0.183     0.263
+(0.3, 0.5]            25    0.384     0.520
+(0.5, 0.7]            19    0.603     0.421
+(0.7, 0.9]            13    0.791     0.538
+(0.9, 1.0]            22    0.983     0.773
+
+------------------------------------------------------------------------------------------
+6. INICIO DE TEMPORADA (rondas 1-3): piloto con mayor probabilidad y prob. del campeón real
+------------------------------------------------------------------------------------------
+  2021 R1: v2 top=HAM  52.2% | campeón real  18.8% || v1 top=HAM  93.2% | campeón   0.0%
+  2021 R2: v2 top=HAM  45.8% | campeón real  44.3% || v1 top=HAM  58.3% | campeón  31.2%
+  2021 R3: v2 top=HAM  79.4% | campeón real  17.8% || v1 top=HAM  97.0% | campeón   2.9%
+  2022 R1: v2 top=HAM  40.2% | campeón real  35.8% || v1 top=LEC  78.6% | campeón   0.0%
+  2022 R2: v2 top=VER  42.6% | campeón real  42.6% || v1 top=LEC  80.9% | campeón   0.4%
+  2022 R3: v2 top=LEC  76.0% | campeón real  12.9% || v1 top=LEC  99.9% | campeón   0.0%
+  2023 R1: v2 top=VER  79.7% | campeón real  79.7% || v1 top=VER  87.8% | campeón  87.8%
+  2023 R2: v2 top=VER  62.1% | campeón real  62.1% || v1 top=PER  56.4% | campeón  43.6%
+  2023 R3: v2 top=VER  80.7% | campeón real  80.7% || v1 top=VER  62.3% | campeón  62.3%
+  2024 R1: v2 top=VER  96.0% | campeón real  96.0% || v1 top=VER  98.9% | campeón  98.9%
+  2024 R2: v2 top=VER  96.3% | campeón real  96.3% || v1 top=VER  99.0% | campeón  99.0%
+  2024 R3: v2 top=VER  82.0% | campeón real  82.0% || v1 top=SAI  35.4% | campeón  20.8%
+  2025 R1: v2 top=NOR  58.5% | campeón real  58.5% || v1 top=NOR  99.7% | campeón  99.7%
+  2025 R2: v2 top=NOR  54.9% | campeón real  54.9% || v1 top=NOR  97.4% | campeón  97.4%
+  2025 R3: v2 top=NOR  47.7% | campeón real  47.7% || v1 top=NOR  82.8% | campeón  82.8%
+
+------------------------------------------------------------------------------------------
+7. VOLATILIDAD (|cambio de prob.| entre rondas consecutivas, pilotos con p>5%, primer 75% de temporada)
+------------------------------------------------------------------------------------------
+  v2 LambdaRank oficial     : salto medio=0.100 | % de saltos > 0.30 = 5.8% | n=156
+  v2 Ritmo reciente MC      : salto medio=0.107 | % de saltos > 0.30 = 8.9% | n=123
+  v2 Líder suavizado        : salto medio=0.120 | % de saltos > 0.30 = 8.0% | n=138
+  v1 LambdaRank             : salto medio=0.157 | % de saltos > 0.30 = 20.6% | n=131
+
+------------------------------------------------------------------------------------------
+8. TRAYECTORIAS DEL MODELO OFICIAL (% de título por ronda; campeón real y subcampeón)
+------------------------------------------------------------------------------------------
+  2021 VER: 19 44 18 16 31 38 53 49 83 40 34 36 42 38 32 56 58 77 74 72 40 100
+  2021 HAM: 52 46 79 80 66 57 45 49 17 60 66 64 58 62 68 44 42 23 26 28 60 0
+  2022 VER: 36 43 13 41 45 74 70 78 90 80 81 96 100 100 100 100 100 100 100 100 100 100
+  2022 LEC: 8 25 76 49 48 19 18 2 2 3 16 2 0 0 0 0 0 0 0 0 0 0
+  2023 VER: 80 62 81 55 71 91 95 96 99 100 100 100 100 100 100 100 100 100 100 100 100 100
+  2023 PER: 10 32 13 42 27 7 4 2 1 0 0 0 0 0 0 0 0 0 0 0 0 0
+  2024 VER: 96 96 82 85 88 90 94 78 89 92 98 98 95 98 97 90 90 92 96 96 100 100 100 100
+  2024 NOR: 0 0 1 1 0 1 1 1 5 5 2 2 5 2 3 10 8 8 4 4 0 0 0 0
+  2025 NOR: 59 55 48 40 39 21 24 54 39 40 41 56 36 48 17 21 28 18 32 66 93 90 80 100
+  2025 VER: 11 12 18 10 11 6 9 8 2 2 0 0 0 0 0 0 1 0 4 1 0 6 14 0
+
+------------------------------------------------------------------------------------------
+9. NOTAS Y LIMITACIONES (texto fijo)
+------------------------------------------------------------------------------------------
+  - Solo hay 5 campeonatos en test (n=5 desenlaces); las 114 rondas están fuertemente autocorrelacionadas.
+  - Diferencias pequeñas de NLL/Brier entre modelos NO son concluyentes; mirar en cuántas temporadas gana cada uno.
+  - Alineación futura = pilotos que corrieron en la ronda de corte; no se modelan cambios de piloto/equipo ni desarrollo del coche.
+  - Vuelta rápida simulada como +1 a un piloto al azar del top 10; GPs a medios puntos (Spa 2021) y puntos dobles (2014) no se modelan.
+  - Variables de contexto de campeonato quedan congeladas en el corte para todas las carreras simuladas.
+
+Archivos: D:\Backup 2\Escritorio\Universidad\NOVENO_SEMESTRE\Machine Learning\ProyectoFinal\f1_ml_predictor\resultados\fase5_evolucion_campeonato.csv | D:\Backup 2\Escritorio\Universidad\NOVENO_SEMESTRE\Machine Learning\ProyectoFinal\f1_ml_predictor\resultados\fase6_metricas_detalle.csv | D:\Backup 2\Escritorio\Universidad\NOVENO_SEMESTRE\Machine Learning\ProyectoFinal\f1_ml_predictor\resultados\params_simulacion.json

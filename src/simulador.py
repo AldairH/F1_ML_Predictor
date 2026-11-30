@@ -1,35 +1,66 @@
 # src/simulador.py
-import pickle
+"""
+FASE 4 (v2): motor determinista + simulador LightGBM -> Plackett-Luce -> Monte Carlo.
+
+Cambios clave respecto a v1:
+  1. El estado de cada piloto/equipo en el corte se calcula con la MISMA definición que en el
+     entrenamiento (ventanas sobre el historial completo, cruzando temporadas). Antes solo se usaba
+     la temporada en curso, de modo que en la ronda 1 la "forma" era una sola carrera.
+  2. Sin información del futuro: la alineación futura = pilotos que corrieron en la ronda de corte;
+     las features de circuito salen solo del historial; del calendario futuro solo se usa
+     (ronda, circuito, si hay sprint).
+  3. Efectos aleatorios COMUNES por simulación (equipo y piloto persistentes en lo que resta de la
+     temporada + choque por equipo en cada GP). Antes cada carrera era independiente y los scores
+     fijos, lo que da probabilidades sobreconfiadas.
+  4. Reglas de puntos por temporada (vuelta rápida 2019-2024, sprint 3-2-1 en 2021).
+  5. tau y sigmas se afinan en validación (backtest.py) en lugar de fijarse a mano.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
+
 from config import (
-    DIR_DATA_PROCESSED,
-    DIR_RESULTADOS,
-    PUNTOS_CARRERA,
-    PUNTOS_SPRINT,
+    DNF_PRIOR,
     RANDOM_SEED,
+    RUTA_PARAMS,
+    puntos_maximos_en_juego,
+    reglas_puntos,
 )
+from definiciones import COLS_CIRCUITO, FEATURES_FUTURO, FEATURES_FUTURO_SIN_CTX
+
+PARAMS_DEFAULT = {"tau": 1.0, "sigma_equipo_temp": 0.4, "sigma_piloto_temp": 0.15, "sigma_equipo_gp": 0.15}
+PARAMS_V1 = {"tau": 1.15, "sigma_equipo_temp": 0.0, "sigma_piloto_temp": 0.0, "sigma_equipo_gp": 0.0}
+
+ETIQUETAS_MODELOS = {
+    "lambdarank": "LambdaRank (original)",
+    "lambdarank_sin_ctx": "LambdaRank (sin contexto de campeonato)",
+    "lambdarank_pts": "LambdaRank (relevancia = puntos)",
+    "clasificador": "Clasificador base",
+    "ritmo": "Baseline ritmo reciente (media de puntos 10 GP)",
+}
+CLAVES_RANKERS = ["lambdarank", "lambdarank_sin_ctx", "lambdarank_pts"]
 
 
+# =============================================================================
+# MOTOR DETERMINISTA
+# =============================================================================
 class MotorDeterministaF1:
-    """
-    Representa el motor matemático determinista actual (Secciones 1 y 5 del documento).
-    Calcula puntos máximos restantes, viabilidad matemática y condiciones mínimas.
-    """
-
     @staticmethod
-    def calcular_puntos_maximos_restantes(rondas_restantes_df: pd.DataFrame) -> float:
+    def calcular_puntos_maximos_restantes(rondas_restantes_df: pd.DataFrame, temporada: int | None = None) -> float:
         if rondas_restantes_df.empty:
             return 0.0
+        if temporada is None:
+            temporada = int(rondas_restantes_df["temporada"].iloc[0])
         n_carreras = rondas_restantes_df["ronda"].nunique()
-        sprints_por_ronda = rondas_restantes_df.groupby("ronda")["puntos_sprint"].max()
-        n_sprints = int((sprints_por_ronda > 0).sum())
-        return float(n_carreras * 25 + n_sprints * 8)
+        sprints = rondas_restantes_df.groupby("ronda")["puntos_sprint"].max()
+        return puntos_maximos_en_juego(temporada, n_carreras, int((sprints > 0).sum()))
 
     @staticmethod
-    def evaluar_supervivencia_matematica(
-        puntos_actuales: pd.Series, max_pts_restantes: float
-    ) -> pd.DataFrame:
+    def evaluar_supervivencia_matematica(puntos_actuales: pd.Series, max_pts_restantes: float) -> pd.DataFrame:
         pts_lider = puntos_actuales.max()
         techo_piloto = puntos_actuales + max_pts_restantes
         vivos = techo_piloto >= pts_lider
@@ -49,270 +80,357 @@ class MotorDeterministaF1:
         })
 
 
+# =============================================================================
+# PREDICTORES (todos exponen .predict(X) -> score, mayor = mejor)
+# =============================================================================
+class PredictorClasificador:
+    """Convierte P(terminar en puntos) en logit para usarlo en Plackett-Luce."""
+
+    def __init__(self, clf):
+        self.clf = clf
+
+    def predict(self, X):
+        p = np.clip(self.clf.predict_proba(X)[:, 1], 1e-3, 1 - 1e-3)
+        return np.log(p / (1 - p))
+
+
+class PredictorRitmo:
+    """Baseline sin ML pesado: score = log(0.5 + media de puntos de los últimos 10 GP)."""
+
+    def predict(self, X):
+        return np.log(0.5 + X["piloto_pts_media_10"].to_numpy(dtype=float))
+
+
+def construir_predictores(m: dict) -> dict:
+    """{clave: (predictor, lista_de_features)} con los modelos disponibles de un año."""
+    out = {
+        "lambdarank": (m["ranker_futuro"], m["features_futuro"]),
+        "clasificador": (PredictorClasificador(m["clf_futuro"]), m["features_futuro"]),
+        "ritmo": (PredictorRitmo(), m["features_futuro"]),
+    }
+    if m.get("ranker_sin_ctx_futuro") is not None:
+        out["lambdarank_sin_ctx"] = (m["ranker_sin_ctx_futuro"], m.get("features_sin_ctx", FEATURES_FUTURO_SIN_CTX))
+    if m.get("ranker_pts_futuro") is not None:
+        out["lambdarank_pts"] = (m["ranker_pts_futuro"], m["features_futuro"])
+    return out
+
+
+def cargar_config_simulacion():
+    if RUTA_PARAMS.exists():
+        with open(RUTA_PARAMS, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+
+def obtener_predictor_oficial(modelos_anio: dict, cfg: dict | None = None):
+    """(predictor, features, params, clave) del modelo oficial elegido en validación (o el original)."""
+    preds = construir_predictores(modelos_anio)
+    if cfg is None:
+        print("AVISO: cfg es None; usando modelo 'lambdarank' y PARAMS_DEFAULT.")
+        clave = "lambdarank"
+        params = dict(PARAMS_DEFAULT)
+    else:
+        clave = cfg.get("modelo_oficial", "lambdarank")
+        if clave not in preds:
+            raise ValueError(
+                f"Modelo oficial '{clave}' no disponible. Claves disponibles: {sorted(preds.keys())}"
+            )
+        params = {**PARAMS_DEFAULT, **(cfg.get("params", {}).get(clave, {}))}
+    pred, feats = preds[clave]
+    return pred, feats, params, clave
+
+
+# =============================================================================
+# ESTADO EN EL CORTE (misma definición que features.py, pero "después" de la ronda de corte)
+# =============================================================================
+def _cola(df: pd.DataFrame, clave: str, col: str, w: int) -> pd.Series:
+    """Media de las últimas w filas por grupo (df debe venir ordenado cronológicamente)."""
+    return df.groupby(clave).tail(w).groupby(clave)[col].mean()
+
+
+def _estado_desde_historial(h: pd.DataFrame, temporada: int, activos: list, pts_all: pd.Series):
+    hp = h[h["piloto_id"].isin(activos)]
+    g = hp.groupby("piloto_id")
+    est = g.agg(constructor_id=("constructor_id", "last"), piloto_carreras_previas=("race_id", "size"))
+
+    for w in (3, 5, 10):
+        est[f"piloto_pos_media_{w}"] = _cola(hp, "piloto_id", "pos_ajustada", w)
+        est[f"piloto_pts_media_{w}"] = _cola(hp, "piloto_id", "puntos_carrera", w)
+        est[f"piloto_dnf_rate_{w}"] = _cola(hp, "piloto_id", "dnf", w)
+    for w in (3, 5):
+        est[f"piloto_parrilla_media_{w}"] = _cola(hp, "piloto_id", "parrilla", w)
+    est["piloto_pos_ewma_5"] = g["pos_ajustada"].apply(lambda s: s.ewm(span=5, min_periods=1).mean().iloc[-1])
+    est["piloto_delta_pos_media_5"] = _cola(hp, "piloto_id", "delta_pos", 5)
+
+    # --- contexto de campeonato (solo temporada en curso)
+    hc = hp[hp["temporada"] == temporada]
+    est["victorias_temp_previas"] = hc.groupby("piloto_id")["posicion_final"].apply(lambda s: int((s == 1).sum()))
+    est["podios_temp_previos"] = hc.groupby("piloto_id")["posicion_final"].apply(lambda s: int((s <= 3).sum()))
+    est[["victorias_temp_previas", "podios_temp_previos"]] = est[["victorias_temp_previas", "podios_temp_previos"]].fillna(0)
+    est["puntos_acum_previos"] = pts_all.reindex(est.index).fillna(0.0)
+    max_pts = float(pts_all.max())
+    est["gap_puntos_lider"] = max_pts - est["puntos_acum_previos"]
+    est["ratio_puntos_lider"] = est["puntos_acum_previos"] / max_pts if max_pts > 0 else 1.0
+    est["pos_campeonato_previa"] = pts_all.rank(ascending=False, method="min").reindex(est.index)
+
+    # --- equipo (agregado por GP, como en features.py)
+    he = h[h["constructor_id"].isin(est["constructor_id"].unique())]
+    eq = (
+        he.groupby(["constructor_id", "temporada", "ronda", "race_id"], as_index=False)
+        .agg(eq_pos=("pos_ajustada", "mean"), eq_mejor=("pos_ajustada", "min"),
+             eq_pts=("puntos_totales_finde", "sum"), eq_grid=("parrilla", "mean"), eq_dnf=("dnf", "mean"))
+        .sort_values(["constructor_id", "race_id"])
+    )
+    for w in (3, 5):
+        for nom, col in (("pos_media", "eq_pos"), ("mejor_pos", "eq_mejor"),
+                         ("pts_media", "eq_pts"), ("parrilla_media", "eq_grid")):
+            est[f"equipo_{nom}_{w}"] = est["constructor_id"].map(_cola(eq, "constructor_id", col, w))
+    est["equipo_dnf_rate_10"] = est["constructor_id"].map(_cola(eq, "constructor_id", "eq_dnf", 10))
+    pts_eq_temp = eq[eq["temporada"] == temporada].groupby("constructor_id")["eq_pts"].sum()
+    est["equipo_pts_temp_previos"] = est["constructor_id"].map(pts_eq_temp).fillna(0.0)
+    est["piloto_vs_equipo_pos_5"] = est["piloto_pos_media_5"] - est["equipo_pos_media_5"]
+    return est, eq, hp
+
+
+def _aplicar_modificaciones(est: pd.DataFrame, mods: dict):
+    """Contrafactuales del modo '¿Y si...?'. Devuelve dict piloto_id -> p_dnf forzada."""
+    p_dnf_forzada = {}
+    for pid, m in mods.items():
+        if pid not in est.index:
+            continue
+        if "ritmo_pts_override" in m:
+            for w in (3, 5, 10):
+                est.loc[pid, f"piloto_pts_media_{w}"] = m["ritmo_pts_override"]
+        if "ritmo_pos_override" in m:
+            for w in (3, 5, 10):
+                est.loc[pid, f"piloto_pos_media_{w}"] = m["ritmo_pos_override"]
+            est.loc[pid, "piloto_pos_ewma_5"] = m["ritmo_pos_override"]
+        if "parrilla_override" in m:
+            est.loc[pid, "piloto_parrilla_media_3"] = m["parrilla_override"]
+            est.loc[pid, "piloto_parrilla_media_5"] = m["parrilla_override"]
+        if "equipo_pts_override" in m:
+            est.loc[pid, "equipo_pts_media_3"] = m["equipo_pts_override"]
+            est.loc[pid, "equipo_pts_media_5"] = m["equipo_pts_override"]
+        if "dnf_override" in m:
+            for w in (3, 5, 10):
+                est.loc[pid, f"piloto_dnf_rate_{w}"] = m["dnf_override"]
+            p_dnf_forzada[pid] = float(m["dnf_override"])
+    est["piloto_vs_equipo_pos_5"] = est["piloto_pos_media_5"] - est["equipo_pos_media_5"]
+    return p_dnf_forzada
+
+
+@dataclass
+class BaseEscenario:
+    """Todo lo que NO depende del modelo: estado en el corte, calendario futuro y matriz de features."""
+    temporada: int
+    ronda_corte: int
+    info: pd.DataFrame          # índice piloto_id; codigo, nombre, constructor_nombre, puntos_actuales
+    det: pd.DataFrame           # salida del motor determinista (índice piloto_id)
+    idx_act: np.ndarray         # posiciones (en info) de los pilotos que correrán lo que resta
+    equipo_act: np.ndarray      # equipo (0..n_equipos-1) de cada piloto activo
+    n_equipos: int
+    X: pd.DataFrame             # (R * n_act) filas, race-major, columnas FEATURES_FUTURO
+    sprint: np.ndarray          # (R,) bool
+    p_dnf: np.ndarray           # (n_act,)
+    reglas: dict
+    n_carreras_rest: int
+    n_sprints_rest: int
+    max_pts_rest: float
+
+    @property
+    def n_rest(self) -> int:
+        return self.n_carreras_rest
+
+
+def preparar_base(df: pd.DataFrame, temporada: int, ronda_corte: int, modificaciones: dict | None = None) -> BaseEscenario:
+    """
+    df: dataset completo de features (todas las temporadas). Solo se usan filas con race_id <= corte
+    para resultados; del futuro únicamente (ronda, circuito_id, puntos_sprint>0) del calendario.
+    """
+    mods = modificaciones or {}
+    sel = df[(df["temporada"] == temporada) & (df["ronda"] == ronda_corte)]
+    if sel.empty:
+        raise ValueError(f"No existe la ronda {ronda_corte} de {temporada}")
+    rid = int(sel["race_id"].iloc[0])
+    h = df[df["race_id"] <= rid].sort_values(["race_id", "posicion_final"])
+    assert h["race_id"].max() == rid, "El historial contiene carreras posteriores al corte"
+    futuro = df[(df["temporada"] == temporada) & (df["ronda"] > ronda_corte)]
+    reglas = reglas_puntos(temporada)
+
+    activos = list(dict.fromkeys(sel["piloto_id"].tolist()))
+    pas_t = h[h["temporada"] == temporada]
+    info = pas_t.groupby("piloto_id").agg(
+        piloto_codigo=("piloto_codigo", "last"),
+        piloto_nombre=("piloto_nombre", "last"),
+        constructor_nombre=("constructor_nombre", "last"),
+    )
+    pts_all = pas_t.groupby("piloto_id")["puntos_totales_finde"].sum().reindex(info.index).fillna(0.0)
+    for pid, m in mods.items():
+        if "delta_puntos_inmediato" in m and pid in pts_all.index:
+            pts_all.loc[pid] += float(m["delta_puntos_inmediato"])
+    pts_all.index.name = "piloto_id"
+    info["puntos_actuales"] = pts_all
+
+    est, eq, hp = _estado_desde_historial(h, temporada, activos, pts_all)
+    est = est.loc[activos]
+    p_dnf = np.clip(0.5 * est["piloto_dnf_rate_10"] + 0.5 * DNF_PRIOR, 0.03, 0.25).copy()
+    forzadas = _aplicar_modificaciones(est, mods)
+    for pid, v in forzadas.items():
+        p_dnf.loc[pid] = v
+
+    # --- calendario futuro (sin resultados)
+    cal = futuro.groupby("ronda").agg(circuito_id=("circuito_id", "first"), sp=("puntos_sprint", "max")).sort_index()
+    R = len(cal)
+
+    # --- tablas de circuito SOLO con historial
+    pc = hp.groupby(["piloto_id", "circuito_id"])["pos_ajustada"].agg(["mean", "size"])
+    pc_media, pc_n = pc["mean"].to_dict(), pc["size"].to_dict()
+    eq_c = eq.merge(h[["race_id", "circuito_id"]].drop_duplicates("race_id"), on="race_id", how="left")
+    ec_media = eq_c.groupby(["constructor_id", "circuito_id"])["eq_pos"].mean().to_dict()
+
+    cols_est = [c for c in FEATURES_FUTURO if c != "ronda" and c not in COLS_CIRCUITO]
+    bloques = []
+    for ronda_k, circ in zip(cal.index, cal["circuito_id"]):
+        b = est[cols_est].copy()
+        b["ronda"] = int(ronda_k)
+        b["piloto_circuito_visitas"] = [pc_n.get((p, circ), 0) for p in b.index]
+        b["piloto_circuito_pos_media"] = [pc_media.get((p, circ), np.nan) for p in b.index]
+        b["equipo_circuito_pos_media"] = [ec_media.get((c, circ), np.nan) for c in est["constructor_id"]]
+        b["piloto_circuito_pos_media"] = b["piloto_circuito_pos_media"].fillna(est["piloto_pos_media_5"])
+        b["equipo_circuito_pos_media"] = b["equipo_circuito_pos_media"].fillna(est["equipo_pos_media_5"])
+        bloques.append(b)
+    X = pd.concat(bloques, ignore_index=True)[FEATURES_FUTURO] if bloques else pd.DataFrame(columns=FEATURES_FUTURO)
+
+    sprint = (cal["sp"].to_numpy() > 0) if R else np.zeros(0, dtype=bool)
+    n_sp = int(sprint.sum())
+    max_rest = puntos_maximos_en_juego(temporada, R, n_sp)
+    det = MotorDeterministaF1.evaluar_supervivencia_matematica(pts_all, max_rest)
+    codigos, _ = pd.factorize(est["constructor_id"])
+    return BaseEscenario(
+        temporada=temporada, ronda_corte=ronda_corte, info=info, det=det,
+        idx_act=info.index.get_indexer(activos), equipo_act=codigos, n_equipos=int(codigos.max()) + 1,
+        X=X, sprint=sprint, p_dnf=p_dnf.to_numpy(dtype=float), reglas=reglas,
+        n_carreras_rest=R, n_sprints_rest=n_sp, max_pts_rest=max_rest,
+    )
+
+
+# =============================================================================
+# ESCENARIO (base + modelo) Y SIMULACIÓN
+# =============================================================================
+@dataclass
+class Escenario:
+    reglas: dict
+    pts_actuales: np.ndarray    # (n_tot,)
+    idx_act: np.ndarray         # (n_act,)
+    equipo_act: np.ndarray      # (n_act,)
+    n_equipos: int
+    S: np.ndarray               # (R, n_act) scores
+    p_dnf: np.ndarray           # (n_act,)
+    sprint: np.ndarray          # (R,) bool
+
+
+def crear_escenario(base: BaseEscenario, predictor, features: list) -> Escenario:
+    n_act = len(base.idx_act)
+    R = base.n_carreras_rest
+    if R > 0:
+        S = np.asarray(predictor.predict(base.X[features]), dtype=float).reshape(R, n_act)
+    else:
+        S = np.zeros((0, n_act))
+    return Escenario(
+        reglas=base.reglas, pts_actuales=base.info["puntos_actuales"].to_numpy(dtype=float),
+        idx_act=base.idx_act, equipo_act=base.equipo_act, n_equipos=base.n_equipos,
+        S=S, p_dnf=base.p_dnf, sprint=base.sprint,
+    )
+
+
+def _tabla(arr: np.ndarray, n: int) -> np.ndarray:
+    return np.pad(arr[:n], (0, max(0, n - len(arr))))
+
+
+def _puntos_desde_utilidad(util: np.ndarray, tabla: np.ndarray):
+    orden = np.argsort(-util, axis=1)
+    pts = np.zeros(util.shape)
+    np.put_along_axis(pts, orden, np.broadcast_to(tabla, util.shape), axis=1)
+    return pts, orden
+
+
+def simular_escenario(esc: Escenario, params: dict | None, n_sim: int, seed: int = RANDOM_SEED, detalle: bool = False) -> dict:
+    p = {**PARAMS_DEFAULT, **(params or {})}
+    rng = np.random.default_rng(seed)
+    n_tot, n_act, R = len(esc.pts_actuales), len(esc.idx_act), esc.S.shape[0]
+
+    if R == 0:
+        lider = (esc.pts_actuales == esc.pts_actuales.max()).astype(float)
+        out = {"prob": lider / lider.sum()}
+        if detalle:
+            out.update(pts_esp=esc.pts_actuales.copy(), p10=esc.pts_actuales.copy(), p90=esc.pts_actuales.copy())
+        return out
+
+    acum = np.tile(esc.pts_actuales, (n_sim, 1))
+    tau = p["tau"]
+    persist = np.zeros((n_sim, n_act))
+    if p["sigma_equipo_temp"] > 0:   # el coche "sube o baja" para toda la temporada restante
+        persist += rng.normal(0, p["sigma_equipo_temp"], (n_sim, esc.n_equipos))[:, esc.equipo_act]
+    if p["sigma_piloto_temp"] > 0:
+        persist += rng.normal(0, p["sigma_piloto_temp"], (n_sim, n_act))
+
+    tabla_c = _tabla(esc.reglas["carrera"], n_act)
+    tabla_s = _tabla(esc.reglas["sprint"], n_act)
+    fl = esc.reglas["vuelta_rapida"]
+    k_fl = min(10, n_act)
+    filas = np.arange(n_sim)
+
+    for r in range(R):
+        util_fin = esc.S[r][None, :] / tau + persist
+        if p["sigma_equipo_gp"] > 0:  # fin de semana bueno/malo compartido por el equipo
+            util_fin = util_fin + rng.normal(0, p["sigma_equipo_gp"], (n_sim, esc.n_equipos))[:, esc.equipo_act]
+        if esc.sprint[r]:
+            pts_s, _ = _puntos_desde_utilidad(util_fin + rng.gumbel(size=(n_sim, n_act)), tabla_s)
+            acum[:, esc.idx_act] += pts_s
+        util = util_fin + rng.gumbel(size=(n_sim, n_act))
+        dnf = rng.random((n_sim, n_act)) < esc.p_dnf[None, :]
+        util = np.where(dnf, util - 1e3, util)
+        pts, orden = _puntos_desde_utilidad(util, tabla_c)
+        pts[dnf] = 0.0
+        if fl > 0:
+            pil = orden[filas, rng.integers(0, k_fl, n_sim)]
+            pts[filas, pil] += fl * (~dnf[filas, pil])
+        acum[:, esc.idx_act] += pts
+
+    ganadores = np.argmax(acum + esc.pts_actuales[None, :] * 1e-6, axis=1)
+    out = {"prob": np.bincount(ganadores, minlength=n_tot) / n_sim}
+    if detalle:
+        out.update(pts_esp=acum.mean(axis=0), p10=np.percentile(acum, 10, axis=0), p90=np.percentile(acum, 90, axis=0))
+    return out
+
+
+def tabla_resultados(base: BaseEscenario, res: dict) -> pd.DataFrame:
+    det = base.det.reset_index()
+    t = base.info.reset_index()[["piloto_id", "piloto_codigo", "piloto_nombre", "constructor_nombre"]].merge(det, on="piloto_id")
+    t["prob_campeon_mc"] = res["prob"]
+    t["pts_esperados_mc"] = res.get("pts_esp", t["puntos_actuales"].to_numpy())
+    t["pts_p10_mc"] = res.get("p10", t["puntos_actuales"].to_numpy())
+    t["pts_p90_mc"] = res.get("p90", t["puntos_actuales"].to_numpy())
+    return t.sort_values(["prob_campeon_mc", "puntos_actuales"], ascending=False).reset_index(drop=True)
+
+
 class SimuladorPlackettLuceMC:
-    """
-    Simulador probabilístico acoplado: LightGBM (scores) -> Plackett-Luce -> Monte Carlo.
-    Utiliza el Gumbel-Max Trick para muestrear permutaciones completas sin reemplazo.
-    """
+    """Interfaz de alto nivel (la usan la API y el demo '¿Y si...?')."""
 
-    def __init__(self, temperatura: float = 1.15, n_simulaciones: int = 10000, seed: int = RANDOM_SEED):
-        self.temperatura = temperatura
+    def __init__(self, params: dict | None = None, n_simulaciones: int = 10000, seed: int = RANDOM_SEED):
+        self.params = {**PARAMS_DEFAULT, **(params or {})}
         self.n_simulaciones = n_simulaciones
-        self.rng = np.random.default_rng(seed)
+        self.seed = seed
 
-    def probabilidades_victoria_plackett_luce(self, scores: np.ndarray) -> np.ndarray:
-        logits = (scores - np.max(scores)) / self.temperatura
-        pesos = np.exp(logits)
-        return pesos / np.sum(pesos)
+    @staticmethod
+    def probabilidades_victoria_plackett_luce(scores: np.ndarray, tau: float) -> np.ndarray:
+        z = (scores - np.max(scores)) / tau
+        w = np.exp(z)
+        return w / w.sum()
 
-    def simular_carrera_plackett_luce(
-        self, scores: np.ndarray, tasas_dnf: np.ndarray = None, es_sprint: bool = False
-    ) -> np.ndarray:
-        n_pilotos = len(scores)
-        logits = (scores / self.temperatura).reshape(1, n_pilotos)
-
-        ruido_gumbel = self.rng.gumbel(loc=0.0, scale=1.0, size=(self.n_simulaciones, n_pilotos))
-        utilidad = logits + ruido_gumbel
-
-        if tasas_dnf is not None and not es_sprint:
-            prob_dnf = np.clip(tasas_dnf, 0.03, 0.25).reshape(1, n_pilotos)
-            matriz_dnf = self.rng.random((self.n_simulaciones, n_pilotos)) < prob_dnf
-            utilidad = np.where(matriz_dnf, utilidad - 100.0, utilidad)
-
-        orden_llegada = np.argsort(-utilidad, axis=1)
-
-        tabla_pts = np.array(
-            PUNTOS_SPRINT[:n_pilotos] if es_sprint else PUNTOS_CARRERA[:n_pilotos],
-            dtype=np.float32,
-        )
-        if len(tabla_pts) < n_pilotos:
-            tabla_pts = np.pad(tabla_pts, (0, n_pilotos - len(tabla_pts)), constant_values=0.0)
-
-        puntos_simulados = np.zeros((self.n_simulaciones, n_pilotos), dtype=np.float32)
-        filas_idx = np.arange(self.n_simulaciones)[:, None]
-        puntos_simulados[filas_idx, orden_llegada] = tabla_pts[np.arange(n_pilotos)]
-
-        if tasas_dnf is not None and not es_sprint:
-            puntos_simulados = np.where(matriz_dnf, 0.0, puntos_simulados)
-
-        return puntos_simulados
-
-    def _construir_estado_post_ronda(self, df_pasado: pd.DataFrame) -> pd.DataFrame:
-        """
-        Calcula el estado actualizado de cada piloto y constructor usando las carreras
-        ya disputadas en la temporada actual (incluyendo `ronda_corte`), evitando arrastrar
-        la inercia del monoplaza del año anterior.
-        """
-        df_pasado = df_pasado.sort_values("ronda")
-        estado = df_pasado.groupby("piloto_id", as_index=False).last().copy()
-
-        # 1. Acumulados reales de la temporada hasta ronda_corte (incluida)
-        pts_tot = df_pasado.groupby("piloto_id")["puntos_totales_finde"].sum()
-        wins_tot = df_pasado.groupby("piloto_id")["posicion_final"].apply(lambda s: (s == 1).sum())
-        pods_tot = df_pasado.groupby("piloto_id")["posicion_final"].apply(lambda s: (s <= 3).sum())
-
-        estado["puntos_acum_previos"] = estado["piloto_id"].map(pts_tot).fillna(0.0)
-        estado["victorias_temp_previas"] = estado["piloto_id"].map(wins_tot).fillna(0)
-        estado["podios_temp_previos"] = estado["piloto_id"].map(pods_tot).fillna(0)
-
-        max_pts = estado["puntos_acum_previos"].max()
-        estado["gap_puntos_lider"] = max_pts - estado["puntos_acum_previos"]
-        estado["ratio_puntos_lider"] = np.where(
-            max_pts > 0, estado["puntos_acum_previos"] / max_pts, 1.0
-        )
-        estado["pos_campeonato_previa"] = estado["puntos_acum_previos"].rank(
-            ascending=False, method="min"
-        )
-
-        # 2. Forma del piloto estrictamente en el monoplaza de la temporada actual
-        g_pil = df_pasado.groupby("piloto_id")
-        pts_temp_10 = g_pil["puntos_carrera"].apply(lambda s: s.tail(10).mean())
-        pts_temp_5 = g_pil["puntos_carrera"].apply(lambda s: s.tail(5).mean())
-        pos_temp_10 = g_pil["pos_ajustada"].apply(lambda s: s.tail(10).mean())
-        pos_temp_5 = g_pil["pos_ajustada"].apply(lambda s: s.tail(5).mean())
-        grid_temp_5 = g_pil["parrilla"].apply(lambda s: s.tail(5).mean())
-        dnf_temp_10 = g_pil["dnf"].apply(lambda s: 0.5 * s.tail(10).mean() + 0.5 * 0.12)
-
-        ritmo_pts = 0.65 * estado["piloto_id"].map(pts_temp_10) + 0.35 * estado["piloto_id"].map(pts_temp_5)
-        ritmo_pos = 0.65 * estado["piloto_id"].map(pos_temp_10) + 0.35 * estado["piloto_id"].map(pos_temp_5)
-        ritmo_grid = estado["piloto_id"].map(grid_temp_5)
-        tasa_dnf = estado["piloto_id"].map(dnf_temp_10)
-
-        for w in [3, 5, 10]:
-            estado[f"piloto_pts_media_{w}"] = ritmo_pts
-            estado[f"piloto_pos_media_{w}"] = ritmo_pos
-            estado[f"piloto_dnf_rate_{w}"] = tasa_dnf
-        estado["piloto_pos_ewma_5"] = ritmo_pos
-        estado["piloto_parrilla_media_3"] = ritmo_grid
-        estado["piloto_parrilla_media_5"] = ritmo_grid
-
-        # 3. Forma del constructor en el monoplaza de la temporada actual
-        eq_gp = (
-            df_pasado.groupby(["constructor_id", "ronda"], as_index=False)
-            .agg(
-                eq_pos=("pos_ajustada", "mean"),
-                eq_mejor=("pos_ajustada", "min"),
-                eq_pts=("puntos_totales_finde", "sum"),
-                eq_grid=("parrilla", "mean"),
-            )
-            .sort_values("ronda")
-        )
-        g_eq = eq_gp.groupby("constructor_id")
-        eq_pts_m = g_eq["eq_pts"].apply(lambda s: s.tail(8).mean())
-        eq_pos_m = g_eq["eq_pos"].apply(lambda s: s.tail(8).mean())
-        eq_mej_m = g_eq["eq_mejor"].apply(lambda s: s.tail(8).mean())
-        eq_grd_m = g_eq["eq_grid"].apply(lambda s: s.tail(8).mean())
-        eq_pts_tot = g_eq["eq_pts"].sum()
-
-        for w in [3, 5]:
-            estado[f"equipo_pts_media_{w}"] = estado["constructor_id"].map(eq_pts_m)
-            estado[f"equipo_pos_media_{w}"] = estado["constructor_id"].map(eq_pos_m)
-            estado[f"equipo_mejor_pos_{w}"] = estado["constructor_id"].map(eq_mej_m)
-            estado[f"equipo_parrilla_media_{w}"] = estado["constructor_id"].map(eq_grd_m)
-
-        estado["equipo_pts_temp_previos"] = estado["constructor_id"].map(eq_pts_tot)
-        estado["piloto_vs_equipo_pos_5"] = estado["piloto_pos_media_5"] - estado["equipo_pos_media_5"]
-
-        return estado
-
-    def simular_resto_temporada(
-        self,
-        df_temporada: pd.DataFrame,
-        ronda_corte: int,
-        ranker_futuro,
-        features_futuro: list,
-    ) -> pd.DataFrame:
-        df_pasado = df_temporada[df_temporada["ronda"] <= ronda_corte]
-        df_futuro = df_temporada[df_temporada["ronda"] > ronda_corte]
-
-        pilotos_info = (
-            df_temporada.groupby("piloto_id", as_index=False)
-            .last()[["piloto_id", "piloto_codigo", "piloto_nombre", "constructor_nombre"]]
-        )
-
-        pts_actuales = (
-            df_pasado.groupby("piloto_id")["puntos_totales_finde"]
-            .sum()
-            .reindex(pilotos_info["piloto_id"], fill_value=0.0)
-        )
-
-        max_pts_rest = MotorDeterministaF1.calcular_puntos_maximos_restantes(df_futuro)
-        df_det = MotorDeterministaF1.evaluar_supervivencia_matematica(pts_actuales, max_pts_rest)
-
-        n_pilotos = len(pilotos_info)
-        mapa_idx = {pid: i for i, pid in enumerate(pilotos_info["piloto_id"])}
-
-        if df_futuro.empty:
-            lider_id = pts_actuales.idxmax()
-            res = pilotos_info.merge(df_det, on="piloto_id")
-            res["pts_esperados_mc"] = res["puntos_actuales"]
-            res["pts_p10_mc"] = res["puntos_actuales"]
-            res["pts_p90_mc"] = res["puntos_actuales"]
-            res["prob_campeon_mc"] = (res["piloto_id"] == lider_id).astype(float)
-            return res.sort_values("puntos_actuales", ascending=False).reset_index(drop=True)
-
-        estado_actual_piloto = self._construir_estado_post_ronda(df_pasado)
-        acumulado_mc = np.tile(pts_actuales.to_numpy(dtype=np.float32), (self.n_simulaciones, 1))
-
-        for _, gp_df in df_futuro.groupby("ronda"):
-            gp_df = gp_df.reset_index(drop=True)
-            cols_circuito = [
-                "piloto_id",
-                "ronda",
-                "piloto_circuito_visitas",
-                "piloto_circuito_pos_media",
-                "equipo_circuito_pos_media",
-            ]
-            gp_sim = gp_df[cols_circuito].copy()
-            cols_estaticas = [c for c in features_futuro if c not in cols_circuito]
-
-            gp_sim = gp_sim.merge(
-                estado_actual_piloto[["piloto_id"] + cols_estaticas],
-                on="piloto_id",
-                how="left",
-            )
-
-            for col in features_futuro:
-                if gp_sim[col].isna().any():
-                    gp_sim[col] = gp_sim[col].fillna(gp_df[col])
-
-            scores_gp = ranker_futuro.predict(gp_sim[features_futuro])
-            tasas_dnf = gp_sim["piloto_dnf_rate_10"].to_numpy()
-            indices_pilotos_gp = [mapa_idx[pid] for pid in gp_sim["piloto_id"]]
-
-            tiene_sprint = gp_df["puntos_sprint"].max() > 0
-            if tiene_sprint:
-                pts_sp = self.simular_carrera_plackett_luce(scores_gp, tasas_dnf=None, es_sprint=True)
-                acumulado_mc[:, indices_pilotos_gp] += pts_sp
-
-            pts_dom = self.simular_carrera_plackett_luce(scores_gp, tasas_dnf=tasas_dnf, es_sprint=False)
-            acumulado_mc[:, indices_pilotos_gp] += pts_dom
-
-        desempate = pts_actuales.to_numpy(dtype=np.float32) * 1e-4
-        ganadores_sim = np.argmax(acumulado_mc + desempate, axis=1)
-        conteo_titulos = np.bincount(ganadores_sim, minlength=n_pilotos)
-        prob_mc = conteo_titulos / self.n_simulaciones
-
-        res = pilotos_info.merge(df_det, on="piloto_id")
-        res["pts_esperados_mc"] = acumulado_mc.mean(axis=0)
-        res["pts_p10_mc"] = np.percentile(acumulado_mc, 10, axis=0)
-        res["pts_p90_mc"] = np.percentile(acumulado_mc, 90, axis=0)
-        res["prob_campeon_mc"] = prob_mc
-
-        res["prob_campeon_mc"] = np.where(res["matematicamente_vivo"], res["prob_campeon_mc"], 0.0)
-        if res["prob_campeon_mc"].sum() > 0:
-            res["prob_campeon_mc"] = res["prob_campeon_mc"] / res["prob_campeon_mc"].sum()
-
-        return res.sort_values(["prob_campeon_mc", "puntos_actuales"], ascending=False).reset_index(drop=True)
-
-def calibrar_y_probar_simulador():
-    print("=" * 75)
-    print("INICIANDO FASE 4: MOTOR PLACKETT-LUCE + SIMULADOR DE MONTE CARLO")
-    print("=" * 75)
-
-    df = pd.read_csv(DIR_DATA_PROCESSED / "f1_features_2014_2025.csv")
-    with open(DIR_RESULTADOS / "modelos_entrenados.pkl", "rb") as f:
-        modelos = pickle.load(f)
-
-    # Usamos tau = 0.85 para capturar adecuadamente la incertidumbre en horizontes largos
-    mejor_tau = 0.85
-    print(f"[OK] Temperatura de simulación Monte Carlo configurada en: tau = {mejor_tau:.2f}")
-
-    simulador = SimuladorPlackettLuceMC(temperatura=mejor_tau, n_simulaciones=10000)
-
-    escenarios_demo = [
-        (2021, 15, "Temporada 2021 - Tras Ronda 15 (GP de Rusia, faltan 7 carreras)"),
-        (2023, 10, "Temporada 2023 - Tras Ronda 10 (GP de Gran Bretaña, faltan 12 carreras)"),
-        (2025, 18, "Temporada 2025 - Tras Ronda 18 (GP de Singapur, faltan 6 carreras)"),
-    ]
-
-    for anio, ronda_corte, titulo in escenarios_demo:
-        df_temp = df[df["temporada"] == anio].copy()
-        rk_fut = modelos[anio]["ranker_futuro"]
-        feats_fut = modelos[anio]["features_futuro"]
-
-        tabla_mc = simulador.simular_resto_temporada(df_temp, ronda_corte, rk_fut, feats_fut)
-        vivos_count = tabla_mc["matematicamente_vivo"].sum()
-
-        print("\n" + "-" * 75)
-        print(f"ESCENARIO: {titulo}")
-        print(f"Pilotos matemáticamente vivos (Motor Determinista): {vivos_count} de {len(tabla_mc)}")
-        print("-" * 75)
-        print(
-            f"{'Piloto':<20} | {'Pts Actual':>10} | {'Techo Max':>9} | "
-            f"{'Pts Esp (P10-P90)':>20} | {'Base Det.':>9} | {'Prob ML+MC':>10}"
-        )
-        print("-" * 75)
-        for _, r in tabla_mc.head(5).iterrows():
-            rango_pts = f"{r['pts_esperados_mc']:5.1f} ({r['pts_p10_mc']:3.0f}-{r['pts_p90_mc']:3.0f})"
-            print(
-                f"{r['piloto_nombre']:<20} | {r['puntos_actuales']:>10.1f} | {r['techo_maximo']:>9.1f} | "
-                f"{rango_pts:>20} | {r['prob_baseline_determinista']*100:>8.1f}% | "
-                f"{r['prob_campeon_mc']*100:>9.2f}%"
-            )
-
-    print("\n" + "=" * 75)
-
-
-if __name__ == "__main__":
-    calibrar_y_probar_simulador()
+    def simular_resto_temporada(self, df: pd.DataFrame, temporada: int, ronda_corte: int,
+                                predictor, features: list, modificaciones: dict | None = None) -> pd.DataFrame:
+        base = preparar_base(df, temporada, ronda_corte, modificaciones)
+        esc = crear_escenario(base, predictor, features)
+        res = simular_escenario(esc, self.params, self.n_simulaciones, self.seed, detalle=True)
+        return tabla_resultados(base, res)

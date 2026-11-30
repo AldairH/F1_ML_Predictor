@@ -1,0 +1,43 @@
+{
+  "modelo_oficial": "lambdarank_sin_ctx",
+  "kappa_lider_suave": 2.0,
+  "params": {
+    "lambdarank": {
+      "tau": 3.0,
+      "sigma_equipo_temp": 0.0,
+      "sigma_piloto_temp": 0.0,
+      "sigma_equipo_gp": 0.0
+    },
+    "lambdarank_sin_ctx": {
+      "tau": 3.0,
+      "sigma_equipo_temp": 0.0,
+      "sigma_piloto_temp": 0.0,
+      "sigma_equipo_gp": 0.0
+    },
+    "lambdarank_pts": {
+      "tau": 3.0,
+      "sigma_equipo_temp": 0.0,
+      "sigma_piloto_temp": 0.0,
+      "sigma_equipo_gp": 0.0
+    },
+    "clasificador": {
+      "tau": 3.0,
+      "sigma_equipo_temp": 0.0,
+      "sigma_piloto_temp": 0.0,
+      "sigma_equipo_gp": 0.0
+    },
+    "ritmo": {
+      "tau": 0.25,
+      "sigma_equipo_temp": 0.0,
+      "sigma_piloto_temp": 0.3,
+      "sigma_equipo_gp": 0.0
+    }
+  },
+  "nll_validacion": {
+    "lambdarank": 0.517172063660006,
+    "lambdarank_sin_ctx": 0.4812160631774319,
+    "lambdarank_pts": 0.5309696631694607,
+    "clasificador": 0.5728116996819994,
+    "ritmo": 0.29739084659937387
+  }
+}
