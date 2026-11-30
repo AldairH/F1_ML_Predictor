@@ -130,4 +130,4 @@ Corregir el estado del campeonato en el corte redujo el −log P de 0.771 (v1) a
 
 ## Autores
 
-Hernández Juárez Aldair, Miguel Angel Arieta Flores, Juan Pablo Moreno Cruz, Facultad de Estudios Superiores Aragón, UNAM
+Hernández Juárez Aldair, Miguel Angel Arrieta Flores, Juan Pablo Moreno Cruz, Facultad de Estudios Superiores Aragón, UNAM
